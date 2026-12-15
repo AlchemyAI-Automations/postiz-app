@@ -230,6 +230,10 @@ model Media {
   thumbnailTimestamp Int?
   status             String              @default("ready")
   processingError    String?
+  // AlchemyAI: the file belongs to someone else's bucket folder and `path`
+  // points at it (POST /public/v1/upload-by-reference). Nothing in Postiz may
+  // delete, replace or normalize the file of a reference.
+  isReference        Boolean             @default(false)
   organization       Organization        @relation(fields: [organizationId], references: [id])
   agencies           SocialMediaAgency[]
   userPicture        User[]

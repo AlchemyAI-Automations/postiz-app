@@ -61,6 +61,7 @@ import { GetOrgActivityDto } from '@gitroom/nestjs-libraries/dtos/analytics/get.
 import { ResetCreditsDto } from '@gitroom/nestjs-libraries/dtos/billing/reset.credits.dto';
 import { SubscriptionService } from '@gitroom/nestjs-libraries/database/prisma/subscriptions/subscription.service';
 import dayjs from 'dayjs';
+import { isAllowedUploadPath } from '@gitroom/helpers/utils/valid.url.path';
 
 @ApiTags('Public API')
 @Controller('/public/v1')
@@ -169,11 +170,7 @@ export class PublicIntegrationsController {
     if (
       process.env.RESTRICT_UPLOAD_DOMAINS &&
       body.posts.some((p) =>
-        p.value.some((a) =>
-          a.image.some(
-            (i) => i.path.indexOf(process.env.RESTRICT_UPLOAD_DOMAINS) === -1
-          )
-        )
+        p.value.some((a) => a.image.some((i) => !isAllowedUploadPath(i.path)))
       )
     ) {
       throw new HttpException(
