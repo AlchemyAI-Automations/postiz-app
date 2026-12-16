@@ -1,0 +1,12 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "module": "commonjs",
+    "target": "es2021",
+    "isolatedModules": true,
+    "noImplicitAny": false,
+    "incremental": false,
+    "types": ["jest", "node"]
+  },
+  "include": ["**/*.ts"]
+}

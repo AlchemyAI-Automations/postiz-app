@@ -26,6 +26,7 @@ import {
   getMaxSize,
   uploadStreamToStorage,
 } from '@gitroom/nestjs-libraries/upload/custom.upload.validation';
+import { isMediaReferenceUrl } from '@gitroom/helpers/utils/valid.url.path';
 
 // What every upload is normalized to before a provider ever sees it. The
 // service applies exactly these, so a platform-specific need belongs in the
@@ -80,6 +81,16 @@ const USABLE_AS_IS = new Set([
   '.webp',
   '.gif',
 ]);
+// AlchemyAI: a media by reference is published exactly as its bucket serves
+// it, so the declared type has to be the one its extension promises
+const REFERENCE_CONTENT_TYPES: Record<string, string> = {
+  '.mp4': 'video/mp4',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+};
 
 @Injectable()
 export class MediaService {
@@ -94,6 +105,8 @@ export class MediaService {
     private _temporalService: TemporalService
   ) {}
 
+  // Only the record goes away. AlchemyAI: never remove the stored file here, a
+  // media by reference (isReference) points at a file another app owns
   async deleteMedia(org: string, id: string) {
     return this._mediaRepository.deleteMedia(org, id);
   }
@@ -163,6 +176,86 @@ export class MediaService {
     return adjust
       ? this.saveUploadedFile(org, uploaded.originalname, uploaded.path)
       : this.saveFile(org, uploaded.originalname, uploaded.path);
+  }
+
+  // AlchemyAI: registers a file that already lives in an allowed bucket
+  // (MEDIA_REFERENCE_DOMAINS, or the origin of CLOUDFLARE_BUCKET_URL) without
+  // downloading or copying it: one HEAD to check it exists and read its type
+  // and size, and the record points at the original. Nothing may delete,
+  // replace or normalize that file, see the isReference guards below
+  async saveReference(org: string, url: string, name?: string) {
+    if (!isMediaReferenceUrl(url)) {
+      throw new BadRequestException(
+        'URL is not in an allowed media reference domain'
+      );
+    }
+
+    const parsed = new URL(url);
+    parsed.hash = '';
+    const path = parsed.href;
+    const fileName = parsed.pathname.split('/').pop() || '';
+    const contentType =
+      REFERENCE_CONTENT_TYPES[extname(fileName).toLowerCase()];
+    if (!contentType) {
+      throw new BadRequestException(
+        'File must have a valid extension: .png, .jpg, .jpeg, .gif, .webp, or .mp4'
+      );
+    }
+
+    let response: globalThis.Response;
+    try {
+      response = await fetch(path, {
+        method: 'HEAD',
+        // a redirect would publish a file other than the one checked here
+        redirect: 'manual',
+        // @ts-ignore — undici option, not in lib.dom fetch types
+        dispatcher: getSsrfSafeDispatcher(),
+      });
+    } catch (err) {
+      throw new BadRequestException('Failed to reach URL', { cause: err });
+    }
+    if (!response.ok) {
+      throw new BadRequestException(
+        `File not found at URL (HTTP ${response.status})`
+      );
+    }
+
+    const servedType = (response.headers.get('content-type') || '')
+      .split(';')[0]
+      .trim()
+      .toLowerCase();
+    if (servedType !== contentType) {
+      throw new BadRequestException(
+        `The file is served as ${
+          servedType || 'no content type'
+        }, expected ${contentType}`
+      );
+    }
+
+    const fileSize = Number(response.headers.get('content-length'));
+    if (!fileSize || fileSize < 0) {
+      throw new BadRequestException('The file size is unknown or empty');
+    }
+    if (fileSize > getMaxSize(contentType)) {
+      throw new BadRequestException('File is too large.');
+    }
+
+    return this._mediaRepository.saveReference(org, {
+      name: fileName,
+      path,
+      originalName: name || fileName,
+      fileSize,
+    });
+  }
+
+  // AlchemyAI: the only way a media file is removed from storage. The file of
+  // a media by reference belongs to another app and always stays
+  private async removeMediaFile(media: { name: string; isReference: boolean }) {
+    if (media.isReference) {
+      return;
+    }
+
+    await this.storage.removeFile(media.name);
   }
 
   saveFile(
@@ -360,6 +453,17 @@ export class MediaService {
       return null;
     }
 
+    // AlchemyAI: the normalizer overwrites the file it processes, and the file
+    // of a media by reference is not ours. It is released untouched
+    if (media.isReference) {
+      await this._mediaRepository.finishProcessing(
+        media.organizationId,
+        media.id,
+        {}
+      );
+      return null;
+    }
+
     const processable = PROCESSABLE[extname(media.name).toLowerCase()];
     if (
       !this.processor ||
@@ -405,6 +509,11 @@ export class MediaService {
     }
 
     const org = media.organizationId;
+    // AlchemyAI: a media by reference keeps its own file, whatever the job did
+    if (media.isReference) {
+      await this._mediaRepository.finishProcessing(org, mediaId, {});
+      return true;
+    }
     if (!this.processor) {
       await this.releaseUnprocessed(org, mediaId, media.name);
       return true;
@@ -468,7 +577,7 @@ export class MediaService {
     // container change is harmless, so a failed delete never fails the media
     if (outputName !== media.name) {
       try {
-        await this.storage.removeFile(media.name);
+        await this.removeMediaFile(media);
       } catch (err) {
         console.error(`Could not remove original media ${media.name}:`, err);
       }

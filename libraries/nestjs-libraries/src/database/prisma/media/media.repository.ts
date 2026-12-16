@@ -30,6 +30,38 @@ export class MediaRepository {
     });
   }
 
+  // AlchemyAI: a file of an allowed bucket registered in place. It is final
+  // as is, so it is born ready and never goes through the normalizer
+  saveReference(
+    org: string,
+    data: { name: string; path: string; originalName: string; fileSize: number }
+  ) {
+    return this._media.model.media.create({
+      data: {
+        organization: {
+          connect: {
+            id: org,
+          },
+        },
+        name: data.name,
+        path: data.path,
+        originalName: data.originalName,
+        fileSize: data.fileSize,
+        status: 'ready',
+        isReference: true,
+      },
+      select: {
+        id: true,
+        name: true,
+        originalName: true,
+        path: true,
+        thumbnail: true,
+        alt: true,
+        status: true,
+      },
+    });
+  }
+
   startProcessing(org: string, id: string) {
     return this._media.model.media.update({
       where: { id, organizationId: org },
@@ -84,6 +116,8 @@ export class MediaRepository {
     });
   }
 
+  // Only the record is soft deleted, the stored file stays. AlchemyAI: a media
+  // by reference (isReference) depends on it, its file belongs to another app
   deleteMedia(org: string, id: string) {
     return this._media.model.media.update({
       where: {
