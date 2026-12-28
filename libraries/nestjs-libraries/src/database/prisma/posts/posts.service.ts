@@ -1649,7 +1649,9 @@ export class PostsService {
     previewId: string,
     body: CreatePublicCommentDto,
     userId: string | null,
-    ip: string
+    ip: string,
+    // AlchemyAI: the public API already knows who is calling
+    skipCaptcha = false
   ) {
     const posts = await this.getPostsRecursively(previewId, false);
     if (!posts.length) {
@@ -1665,7 +1667,9 @@ export class PostsService {
       if (!body.displayName?.trim()) {
         throw new BadRequestException('Name is required');
       }
-      await this.verifyRecaptcha(body.recaptchaToken, ip);
+      if (!skipCaptcha) {
+        await this.verifyRecaptcha(body.recaptchaToken, ip);
+      }
     }
 
     const hasStart = typeof body.anchorStart === 'number';

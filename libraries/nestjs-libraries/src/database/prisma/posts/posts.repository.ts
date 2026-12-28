@@ -169,7 +169,8 @@ export class PostsRepository {
   // the 'Unknown Error' placeholder instead). Internal debug strings (e.g.
   // 'Refresh channel needed') and unmapped failures come out as null, except
   // the two unconfirmed-post strings, which get the notification's text.
-  private curatedError(
+  // AlchemyAI: not private, the platform API and its events show the same text
+  curatedError(
     error?: string | null,
     integration?: { providerIdentifier: string; name: string }
   ): string | null {
@@ -1200,6 +1201,7 @@ export class PostsRepository {
     return this._tags.model.tags.update({
       where: {
         id,
+        orgId, // AlchemyAI: scoped, upstream edits the tag of any organization
       },
       data: {
         name: body.name,

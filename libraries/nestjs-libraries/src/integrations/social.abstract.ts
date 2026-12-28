@@ -170,7 +170,7 @@ function safeStringify(obj: any) {
 // AlchemyAI: the diagnostic logs below must never write credentials to the
 // container logs (Meta providers send access_token in the query string, and
 // provider errors can carry Authorization headers).
-const redactSecrets = (text: string) =>
+export const redactSecrets = (text: string) =>
   String(text)
     .replace(
       /((?:access_token|refresh_token|client_secret|token|key|secret)=)[^&\s"']+/gi,

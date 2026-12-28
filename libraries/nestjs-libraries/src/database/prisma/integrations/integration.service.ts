@@ -34,6 +34,7 @@ import {
   EncryptionService,
   integrationEncryptedFields,
 } from '@gitroom/nestjs-libraries/services/encryption.service';
+import { PlatformEventsService } from '@gitroom/nestjs-libraries/platform/platform.events.service';
 
 dayjs.extend(utc);
 
@@ -48,7 +49,8 @@ export class IntegrationService {
     @Inject(forwardRef(() => RefreshIntegrationService))
     private _refreshIntegrationService: RefreshIntegrationService,
     private _temporalService: TemporalService,
-    private _encryptionService: EncryptionService
+    private _encryptionService: EncryptionService,
+    private _platformEvents: PlatformEventsService
   ) {}
 
   async changeActiveCron(orgId: string) {
@@ -348,6 +350,8 @@ export class IntegrationService {
     integration: Integration,
     err = ''
   ) {
+    // AlchemyAI: every way a channel loses its connection ends here
+    await this._platformEvents.channelNeedsReconnection(orgId, integration, err);
     await this._notificationService.inAppNotification(
       orgId,
       `Could not refresh your ${integration.providerIdentifier} channel`,
