@@ -13,6 +13,7 @@ import slugify from 'slugify';
 // import FormData from 'form-data';
 import { Tool } from '@gitroom/nestjs-libraries/integrations/tool.decorator';
 import { Rules } from '@gitroom/nestjs-libraries/chat/rules.description.decorator';
+import { platformConnection } from '@gitroom/nestjs-libraries/platform/platform.gate';
 import { getSsrfSafeDispatcher } from '@gitroom/nestjs-libraries/dtos/webhooks/ssrf.safe.dispatcher';
 import { string } from 'yup';
 
@@ -126,6 +127,8 @@ export class WordpressProvider
           Authorization: `Basic ${auth}`,
           'User-Agent': WORDPRESS_USER_AGENT,
         },
+        // AlchemyAI: a client of Creatia connects to the address that it wrote
+        ...(platformConnection() ? { redirect: 'error' as const } : {}),
         // @ts-ignore - undici-only option; blocks SSRF to internal IPs
         dispatcher: getSsrfSafeDispatcher(),
       });

@@ -5,12 +5,11 @@ import {
   PrismaTransaction,
 } from '@gitroom/nestjs-libraries/database/prisma/prisma.service';
 import { lockOrganization } from '@gitroom/nestjs-libraries/platform/platform.connecting';
-import { ORGANIZATION_PAUSED_MESSAGE } from '@gitroom/nestjs-libraries/platform/platform.post.error';
-import { recordPostsFailed } from '@gitroom/nestjs-libraries/platform/platform.transition';
 
 const platformOrganizationSelect = {
   externalId: true,
-  pausedAt: true,
+  // the one that has not ended, if any
+  pauses: { where: { endedAt: null }, select: { startedAt: true } },
   organization: {
     select: {
       id: true,
@@ -114,54 +113,19 @@ export class PlatformOrganizationsRepository {
     });
   }
 
-  pause(organizationId: string) {
+  // Nothing else changes: every publication asks if its date was in a pause,
+  // whenever somebody gets to it
+  setPaused(organizationId: string, isPaused: boolean) {
     return this._transaction.model.$transaction(async (tx) => {
       await lockOrganization(tx, organizationId);
-      // a second pause does not move the start of the first one
-      await tx.platformOrganization.updateMany({
-        where: { organizationId, pausedAt: null },
-        data: { pausedAt: new Date() },
-      });
-      return tx.platformOrganization.findUniqueOrThrow({
-        where: { organizationId },
-        select: platformOrganizationSelect,
-      });
-    });
-  }
-
-  // What expired during the pause fails here, in the same transaction, and not
-  // when its workflow gets to it: with the worker down for a while, that would
-  // be after the resume, and it would go out late. The dates of the pause stay
-  // for the posts that repeat, whose next times are not rows.
-  resume(organizationId: string) {
-    return this._transaction.model.$transaction(async (tx) => {
-      await lockOrganization(tx, organizationId);
-      const { pausedAt } = await tx.platformOrganization.findUniqueOrThrow({
-        where: { organizationId },
-        select: { pausedAt: true },
-      });
-      if (pausedAt) {
-        const now = new Date();
-        const missed = await tx.post.updateManyAndReturn({
-          where: {
-            organizationId,
-            state: 'QUEUE',
-            deletedAt: null,
-            parentPostId: null,
-            publishRunId: null,
-            publishDate: { lte: now },
-          },
-          data: { state: 'ERROR', error: ORGANIZATION_PAUSED_MESSAGE },
-          select: { id: true },
+      const open = { organizationId, endedAt: null as Date | null };
+      if (!isPaused) {
+        await tx.platformPause.updateMany({
+          where: open,
+          data: { endedAt: new Date() },
         });
-        await recordPostsFailed(
-          tx,
-          missed.map(({ id }) => id)
-        );
-        await tx.platformOrganization.update({
-          where: { organizationId },
-          data: { pausedAt: null, lastPausedAt: pausedAt, resumedAt: now },
-        });
+      } else if (!(await tx.platformPause.count({ where: open }))) {
+        await tx.platformPause.create({ data: { organizationId } });
       }
       return tx.platformOrganization.findUniqueOrThrow({
         where: { organizationId },
@@ -194,8 +158,29 @@ export class PlatformOrganizationsRepository {
       where: { id: organizationId },
       select: {
         deletedAt: true,
-        platform: { select: { pausedAt: true } },
+        platform: {
+          select: { pauses: { where: { endedAt: null }, select: { id: true } } },
+        },
       },
+    });
+  }
+
+  async exist() {
+    return !!(await this._platform.model.platformOrganization.findFirst({
+      select: { organizationId: true },
+    }));
+  }
+
+  // Connected by somebody who never came back to Creatia, or who was not the
+  // person of the session: nobody has to keep their tokens
+  discardUnconfirmedChannels(before: Date) {
+    return this._transaction.model.$transaction(async (tx) => {
+      const where = { createdAt: { lt: before } };
+      await tx.integration.updateMany({
+        where: { platformUnconfirmed: where },
+        data: { deletedAt: new Date(), token: '', refreshToken: '' },
+      });
+      await tx.platformUnconfirmedChannel.deleteMany({ where });
     });
   }
 }

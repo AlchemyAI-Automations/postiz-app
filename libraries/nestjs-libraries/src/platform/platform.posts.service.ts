@@ -1,4 +1,4 @@
-import { ConflictException, HttpException, Injectable } from '@nestjs/common';
+import { HttpException, Injectable } from '@nestjs/common';
 import { PostsService } from '@gitroom/nestjs-libraries/database/prisma/posts/posts.service';
 import { PlatformPostsRepository } from '@gitroom/nestjs-libraries/platform/platform.posts.repository';
 import {
@@ -107,19 +107,11 @@ export class PlatformPostsService {
       );
     }
 
-    // Never in the past: it would look like one that expired during a pause
-    const publishDate = new Date(Math.max(Date.parse(date), Date.now()));
-    await this._postsService
-      .changeDate(orgId, id, publishDate.toISOString(), 'schedule', {
-        state: post.state,
-        publishDate: post.publishDate,
-      })
-      .catch((err) => {
-        // it is not the post that was just read anymore, or it is going out
-        throw err instanceof ConflictException
-          ? new HttpException({ msg: err.message, code: 'post_changed' }, 409)
-          : err;
-      });
+    const { state, publishDate } = post;
+    await this._postsService.changeDate(orgId, id, date, 'schedule', {
+      state,
+      publishDate,
+    });
     return this.load(orgId, id);
   }
 }

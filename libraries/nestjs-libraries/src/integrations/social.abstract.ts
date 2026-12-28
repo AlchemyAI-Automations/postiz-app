@@ -15,7 +15,7 @@ import { createReadStream, readFileSync, statSync } from 'fs';
 import { resolve, sep } from 'path';
 import { Readable } from 'stream';
 import { DashboardFunction } from '@gitroom/nestjs-libraries/integrations/dashboard.function.decorator';
-import { beforeProviderRequest } from '@gitroom/nestjs-libraries/platform/platform.gate';
+import { platformRequest } from '@gitroom/nestjs-libraries/platform/platform.gate';
 
 // Media reads answer headers in well under a second and the chunk sizes the
 // providers ask for finish in under two, with the slowest healthy read we
@@ -653,7 +653,11 @@ export abstract class SocialAbstract {
     // first so the timeout failure names it. Query string is dropped - some
     // providers carry access_token there and details are stored by Temporal.
     setHeartbeatDetails(`fetch ${stripQuery(url)}`);
-    await beforeProviderRequest(options.method); // AlchemyAI
+    // AlchemyAI: only while something is done for a client of Creatia
+    const platformOptions = platformRequest(options);
+    if (platformOptions) {
+      options = await platformOptions;
+    }
 
     const request = await fetch(url, {
       ...options,

@@ -1,5 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { PlatformEvent as PlatformEventRow } from '@prisma/client';
+import { PlatformEvent as PlatformEventRow, Prisma } from '@prisma/client';
 import { createHmac } from 'crypto';
 import { PrismaRepository } from '@gitroom/nestjs-libraries/database/prisma/prisma.service';
 import { PlatformPostsRepository } from '@gitroom/nestjs-libraries/platform/platform.posts.repository';
@@ -7,7 +7,10 @@ import {
   PostErrorCode,
   redactForClient,
 } from '@gitroom/nestjs-libraries/platform/platform.post.error';
-import { isEventsEnabled } from '@gitroom/nestjs-libraries/platform/platform.transition';
+import { PENDING_PREFIX } from '@gitroom/nestjs-libraries/platform/platform.gate';
+
+export const isEventsEnabled = () =>
+  !!process.env.CREATIA_EVENTS_URL && !!process.env.CREATIA_EVENTS_SECRET;
 
 export type PlatformEvent = {
   id: string;
@@ -34,6 +37,20 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const EXPIRE_MS = 14 * DAY_MS;
 const KEEP_MS = 30 * DAY_MS;
 
+// The event of a channel that is waiting for somebody to connect it again
+const OPEN_RECONNECT = 'reconnect:open:';
+const needsReconnection = {
+  deletedAt: null,
+  organization: { platform: { isNot: null } },
+  OR: [
+    { refreshNeeded: true },
+    {
+      inBetweenSteps: true,
+      NOT: { internalId: { startsWith: PENDING_PREFIX } },
+    },
+  ],
+} satisfies Prisma.IntegrationWhereInput;
+
 export const signPlatformEvent = (
   secret: string,
   timestamp: string,
@@ -44,13 +61,13 @@ export const signPlatformEvent = (
     .digest('hex')}`;
 
 // Sends the rows of PlatformEvent to Creatia, until it answers or two weeks
-// pass. The rows are written with the change they tell about
-// (platform.transition.ts), so nothing is lost if this is not running. Several
-// processes can run it: whoever moves `nextAttemptAt` first sends the event.
+// pass. Only for its organizations. The one of a post is written with its
+// result (platform.publications.repository.ts) and the one of a channel comes
+// from its row, so nothing is lost if this is not running. Several processes
+// can run it: whoever moves `nextAttemptAt` first sends the event.
 @Injectable()
 export class PlatformEventsService {
   private readonly _logger = new Logger(PlatformEventsService.name);
-  private _prunedAt = 0;
 
   constructor(
     private _events: PrismaRepository<'platformEvent'>,
@@ -69,7 +86,6 @@ export class PlatformEventsService {
       return;
     }
 
-    await this.prune();
     const due = await this._events.model.platformEvent.findMany({
       where: {
         deliveredAt: null,
@@ -85,12 +101,6 @@ export class PlatformEventsService {
 
   private async process(event: PlatformEventRow) {
     try {
-      if (event.createdAt.getTime() < Date.now() - EXPIRE_MS) {
-        this._logger.error(`Event ${event.id} (${event.type}) expired undelivered`);
-        await this.close(event.id, { expiredAt: new Date() });
-        return;
-      }
-
       // Only the last state of a post or channel matters
       const newer = await this._events.model.platformEvent.findFirst({
         where: {
@@ -250,12 +260,57 @@ export class PlatformEventsService {
     }
   }
 
-  private async prune() {
-    if (Date.now() - this._prunedAt < DAY_MS / 24) {
+  // The channels that stopped working since the last time, whoever noticed: the
+  // row says it, so there is nothing to write along with it
+  async noticeChannels() {
+    if (!isEventsEnabled()) {
       return;
     }
-    this._prunedAt = Date.now();
+
+    // connected again: the next time will be another event
+    for (const event of await this._events.model.platformEvent.findMany({
+      where: {
+        dedupeKey: { startsWith: OPEN_RECONNECT },
+        integration: { NOT: needsReconnection },
+      },
+      select: { id: true },
+    })) {
+      await this.close(event.id, { dedupeKey: `reconnect:${event.id}` });
+    }
+
+    const channels = await this._integration.model.integration.findMany({
+      where: {
+        ...needsReconnection,
+        platformEvents: { none: { dedupeKey: { startsWith: OPEN_RECONNECT } } },
+      },
+      select: { id: true },
+      take: 100,
+    });
+    await this._events.model.platformEvent.createMany({
+      data: channels.map(({ id }) => ({
+        type: 'channel.reconnect_needed',
+        dedupeKey: OPEN_RECONNECT + id,
+        integrationId: id,
+      })),
+      skipDuplicates: true,
+    });
+  }
+
+  // Does not depend on Creatia answering, nor on having where to send them
+  async clean() {
     const before = new Date(Date.now() - KEEP_MS);
+    const { count } = await this._events.model.platformEvent.updateMany({
+      where: {
+        deliveredAt: null,
+        supersededAt: null,
+        expiredAt: null,
+        createdAt: { lt: new Date(Date.now() - EXPIRE_MS) },
+      },
+      data: { expiredAt: new Date() },
+    });
+    if (count) {
+      this._logger.error(`${count} events expired without being delivered`);
+    }
     await this._events.model.platformEvent.deleteMany({
       where: {
         OR: [

@@ -8,7 +8,8 @@ import { IntegrationsActivity } from '@gitroom/orchestrator/activities/integrati
 import { VideoActivity } from '@gitroom/orchestrator/activities/video.activity';
 import { MediaActivity } from '@gitroom/orchestrator/activities/media.activity';
 import { ClippingActivity } from '@gitroom/orchestrator/activities/clipping.activity';
-import { PlatformEventsDispatcher } from '@gitroom/orchestrator/platform.events.dispatcher';
+import { PlatformPostActivity } from '@gitroom/orchestrator/activities/platform.post.activity';
+import { PlatformCycle } from '@gitroom/orchestrator/platform.cycle';
 import { VideoModule } from '@gitroom/nestjs-libraries/videos/video.module';
 import { HealthController } from '@gitroom/orchestrator/health.controller';
 
@@ -20,6 +21,7 @@ const activities = [
   VideoActivity,
   MediaActivity,
   ClippingActivity,
+  PlatformPostActivity, // AlchemyAI
 ];
 @Module({
   imports: [
@@ -28,7 +30,7 @@ const activities = [
     getTemporalModule(true, require.resolve('./workflows'), activities),
   ],
   controllers: [HealthController],
-  providers: [...activities, PlatformEventsDispatcher], // AlchemyAI: events
+  providers: [...activities, PlatformCycle], // AlchemyAI
   get exports() {
     return [...this.providers, ...this.imports];
   },

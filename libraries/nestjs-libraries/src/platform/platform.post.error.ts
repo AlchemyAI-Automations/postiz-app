@@ -6,7 +6,13 @@ export const ORGANIZATION_PAUSED_MESSAGE =
 export const CHANNEL_DELETED_MESSAGE =
   'The channel of this post was deleted, the post was not published';
 
-export const UNCONFIRMED_MESSAGE =
+export const TOO_LATE_MESSAGE =
+  'The date of this post passed while the service was not available, it was not published';
+
+export const NOT_SENT_MESSAGE =
+  'The post could not be prepared and was not sent to the network, it can be published again';
+
+export const INTERRUPTED_MESSAGE =
   'We could not confirm whether this post was published, check the account before publishing it again';
 
 export type PostErrorCode =
@@ -14,6 +20,8 @@ export type PostErrorCode =
   | 'channel_disabled'
   | 'channel_deleted'
   | 'organization_paused'
+  | 'too_late'
+  | 'not_sent'
   | 'rejected'
   | 'unconfirmed'
   | 'post_unavailable'
@@ -32,18 +40,15 @@ const internalErrors: Record<string, [PostErrorCode, string]> = {
     'already_published',
     'The post was not in the queue anymore when its time came',
   ],
-  // written by a resume, for what expired during the pause
+  // and what platform.publications.service.ts does, for the posts of Creatia
   [ORGANIZATION_PAUSED_MESSAGE]: [
     'organization_paused',
     ORGANIZATION_PAUSED_MESSAGE,
   ],
-};
-
-// The texts of our own checks, which travel as a rejection of the network
-const ownMessages: Record<string, PostErrorCode> = {
-  [ORGANIZATION_PAUSED_MESSAGE]: 'organization_paused',
-  [CHANNEL_DELETED_MESSAGE]: 'channel_deleted',
-  [UNCONFIRMED_MESSAGE]: 'unconfirmed',
+  [CHANNEL_DELETED_MESSAGE]: ['channel_deleted', CHANNEL_DELETED_MESSAGE],
+  [TOO_LATE_MESSAGE]: ['too_late', TOO_LATE_MESSAGE],
+  [NOT_SENT_MESSAGE]: ['not_sent', NOT_SENT_MESSAGE],
+  [INTERRUPTED_MESSAGE]: ['unconfirmed', INTERRUPTED_MESSAGE],
 };
 
 const unconfirmedErrors = [
@@ -73,9 +78,11 @@ export function describePostError(
   if (curated) {
     return {
       error: redactForClient(curated),
-      errorCode: unconfirmedErrors.includes(raw)
-        ? 'unconfirmed'
-        : ownMessages[curated] || 'rejected',
+      // the providers say it as a rejection: "X may have already published..."
+      errorCode:
+        unconfirmedErrors.includes(raw) || /may have already/i.test(curated)
+          ? 'unconfirmed'
+          : 'rejected',
     };
   }
 

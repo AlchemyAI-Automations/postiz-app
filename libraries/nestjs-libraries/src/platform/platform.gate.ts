@@ -1,41 +1,72 @@
 import { AsyncLocalStorage } from 'async_hooks';
-import { Context } from '@temporalio/activity';
-import { CancelledFailure } from '@temporalio/common';
 
-type Gate = { check?: () => Promise<void> };
+// Without any import: SocialAbstract needs it, and everything needs that one.
+//
+// What is different while something is done for a client of Creatia. None of it
+// is set for anybody else, and then nothing here does anything.
 
-const gate = new AsyncLocalStorage<Gate>();
+type Connection = {
+  attempt: string;
+  // the one of Creatia, when it happens in a browser: it has to be confirmed
+  state?: string;
+  isWrongAccount?: boolean;
+};
+const connecting = new AsyncLocalStorage<Connection>();
 
-// The server gave this activity up (its workflow was terminated, or it did not
-// answer in time and is already being repeated): whatever it sends now is a
-// second publication. A worker that is shutting down is not that case.
-export const assertNotAbandoned = () => {
-  let details;
-  try {
-    details = Context.current().cancellationDetails;
-  } catch (err) {
-    return;
-  }
+export const runPlatformConnection = <T>(
+  connection: Connection,
+  connect: () => Promise<T>
+): Promise<T> => connecting.run(connection, connect);
 
-  if (details?.notFound || details?.timedOut || details?.cancelRequested) {
-    throw new CancelledFailure('The activity was given up before sending');
+export const platformConnection = () => connecting.getStore();
+
+// The login does not have the account of the channel to connect again
+export const markWrongAccount = () => {
+  const connection = connecting.getStore();
+  if (connection) {
+    connection.isWrongAccount = true;
   }
 };
 
-export const runWithGate = <T>(
-  check: Gate['check'],
-  send: () => Promise<T>
-): Promise<T> => gate.run({ check }, send);
+// A login of Facebook gives the same account id for Facebook and for
+// Instagram: until its page is chosen, a channel has the id of its attempt, so
+// two connections at the same time are two channels
+export const PENDING_PREFIX = 'pending:';
 
-// SocialAbstract.fetch calls it before every request that can change something
-// on the network. Publishing takes several of them, with minutes in between:
-// a story per item, a thread, a photo and then its post.
-export const beforeProviderRequest = async (method?: string) => {
-  const current = gate.getStore();
-  if (!current || !method || method.toUpperCase() === 'GET') {
-    return;
+export const isPendingChannel = (internalId: string) =>
+  internalId.startsWith(PENDING_PREFIX);
+
+const gate = new AsyncLocalStorage<() => Promise<void>>();
+
+// Runs a call to a provider that publishes for a client of Creatia. `check`
+// throws when it is not allowed anymore.
+export const runWithGate = <T>(
+  check: () => Promise<void>,
+  call: () => Promise<T>
+): Promise<T> => gate.run(check, call);
+
+// Right before a request that can change something on the network. Publishing
+// takes several of them, with minutes in between: a photo and then its post, a
+// story per item, the likes and then the repost. A provider with its own HTTP
+// client calls it itself. For everybody else there is no gate.
+export const beforeProviderRequest = async () => {
+  await gate.getStore()?.();
+};
+
+// What SocialAbstract.fetch does different for a client of Creatia, or
+// undefined. A password never follows a redirect: the address was checked, and
+// where it points to was not.
+export const platformRequest = (
+  options: RequestInit
+): Promise<RequestInit> | undefined => {
+  if (!gate.getStore() && !platformConnection()) {
+    return undefined;
   }
 
-  assertNotAbandoned();
-  await current.check?.();
+  const { Authorization = '' } = (options.headers || {}) as Record<string, string>;
+  const isReading = !options.method || options.method.toUpperCase() === 'GET';
+  return (isReading ? Promise.resolve() : beforeProviderRequest()).then(() => ({
+    ...options,
+    ...(Authorization.startsWith('Basic ') ? { redirect: 'error' as const } : {}),
+  }));
 };

@@ -15,12 +15,19 @@ import {
   organizationPaused,
 } from '@gitroom/nestjs-libraries/platform/platform.connecting';
 
+const ASK_AGAIN_MS = 55 * 1000;
+// To confirm a channel that somebody connected in a browser
+const CONFIRM_MS = 24 * 60 * 60 * 1000;
+
 // The organizations that Creatia creates, one per client. They have no users:
 // nothing that connects or publishes asks for one, and nobody signs in to
 // them. Never add the super admin user as a member: canUseSuperAdminApi would
 // then give the client organization the powers of the super admin one.
 @Injectable()
 export class PlatformOrganizationsService {
+  private _exist = false;
+  private _askedAt = 0;
+
   constructor(
     private _repository: PlatformOrganizationsRepository,
     private _integrationService: IntegrationService,
@@ -32,8 +39,8 @@ export class PlatformOrganizationsService {
       id: row.organization.id,
       externalId: row.externalId,
       name: row.organization.name,
-      paused: !!row.pausedAt,
-      pausedAt: row.pausedAt,
+      paused: !!row.pauses.length,
+      pausedAt: row.pauses[0]?.startedAt || null,
       channels: row.organization._count.Integration,
       createdAt: row.organization.createdAt,
       deletedAt: row.organization.deletedAt,
@@ -113,16 +120,16 @@ export class PlatformOrganizationsService {
 
   async pause(id: string) {
     await this.load(id);
-    const paused = await this._repository.pause(id);
+    const paused = await this._repository.setPaused(id, true);
     await this._integrationService.changeActiveCron(id);
     return this.describe(paused);
   }
 
   async resume(id: string) {
-    const { pausedAt } = await this.load(id);
-    const resumed = await this._repository.resume(id);
+    const { pauses } = await this.load(id);
+    const resumed = await this._repository.setPaused(id, false);
     // the pause ended their workflows
-    for (const autopost of pausedAt
+    for (const autopost of pauses.length
       ? await this._autopostService.getAutoposts(id)
       : []) {
       if (autopost.active) {
@@ -157,9 +164,24 @@ export class PlatformOrganizationsService {
     if (!state || state.deletedAt) {
       throw organizationNotFound();
     }
-    if (state.platform?.pausedAt) {
+    if (state.platform?.pauses.length) {
       throw organizationPaused();
     }
     return { isPlatform: !!state.platform };
+  }
+
+  // Asked once a minute while there is none, whoever wants to know
+  async exist() {
+    if (!this._exist && Date.now() - this._askedAt >= ASK_AGAIN_MS) {
+      this._askedAt = Date.now();
+      this._exist = await this._repository.exist();
+    }
+    return this._exist;
+  }
+
+  discardUnconfirmedChannels() {
+    return this._repository.discardUnconfirmedChannels(
+      new Date(Date.now() - CONFIRM_MS)
+    );
   }
 }

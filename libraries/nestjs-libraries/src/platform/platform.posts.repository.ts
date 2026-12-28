@@ -32,7 +32,7 @@ const platformPostSelect = {
   },
 } satisfies Prisma.PostSelect;
 
-const CHANGES_DELAY_MS = 5000;
+const CHANGES_DELAY_MS = 60_000;
 
 type PlatformPostRow = Prisma.PostGetPayload<{
   select: typeof platformPostSelect;
@@ -112,8 +112,9 @@ export class PlatformPostsRepository {
   // The posts that changed since a checkpoint, oldest change first. The
   // checkpoint is the last row that was read, not a page: a post that changes
   // meanwhile moves to the end and comes again, and no other one is skipped.
-  // The window ends some seconds ago, because `updatedAt` is written before its
-  // transaction is visible.
+  // The window ends a minute ago, because `updatedAt` is written before its
+  // transaction is visible. A longer one would still be missed: PLATFORM_API.md
+  // asks for a full reading now and then.
   async changes(
     organizationId: string,
     after: { updatedAt: Date; id: string },
