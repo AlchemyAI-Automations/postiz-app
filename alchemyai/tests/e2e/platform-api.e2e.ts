@@ -1,5 +1,9 @@
 // The platform API (alchemyai/PLATFORM_API.md) as Creatia uses it: over http,
 // against the real backend and workflows. Only the networks are fake.
+jest.mock('@gitroom/nestjs-libraries/upload/upload.factory', () => ({
+  UploadFactory: { createStorage: () => ({}) },
+}));
+
 import { createHmac } from 'node:crypto';
 import { Redis } from 'ioredis';
 import {
@@ -10,6 +14,7 @@ import {
   call,
   CLIENT_KEY,
   comeBack,
+  confirm,
   connectBlog,
   create,
   eventOf,
@@ -17,13 +22,13 @@ import {
   inSeconds,
   inState,
   insertChannel,
+  makePost,
   networks,
   newOrganization,
   NORMAL_KEY,
   prisma,
   published,
   REDIRECT,
-  runningWorkflows,
   setUp,
   STATE,
   stateOf,
@@ -41,7 +46,51 @@ let blogTwo: string;
 
 const redis = new Redis(`${process.env.REDIS_URL}/3`);
 
-beforeAll(setUp);
+let changes: Promise<void>;
+const readChanges = async () => {
+  const org = await newOrganization('changes');
+  const blog = (await connectBlog(org, 'blog-two.fake.test')).body.id;
+  const ids: string[] = [];
+  for (const title of ['A', 'B', 'C']) {
+    ids.push(await create(org, blogPost(blog, `Change ${title}`, { type: 'draft' })));
+  }
+  const since = new Date(
+    (await prisma.post.findUnique({ where: { id: ids[0] } }))!.updatedAt.getTime() - 1
+  ).toISOString();
+  const read = (query: string) =>
+    call('GET', `${API}/posts/changes?limit=1&${query}`, { org });
+
+  // the last minute is left out on purpose
+  await until('the first change', async () => (await read(`since=${since}`)).body.posts.length, 90);
+  const seen: string[] = [];
+  let { body } = await read(`since=${since}`);
+  seen.push(body.posts[0].id);
+  expect(seen).toEqual([ids[0]]);
+
+  // the one that was just read moves to the end
+  await call('PUT', `${API}/posts/${ids[0]}/date`, { org, body: { date: inSeconds(90000) } });
+  await until('every change', async () => {
+    ({ body } = await read(`cursor=${body.cursor}`));
+    seen.push(...body.posts.map((p: any) => p.id));
+    return seen.length >= 4;
+  }, 90);
+  expect(seen).toEqual([ids[0], ids[1], ids[2], ids[0]]);
+  const { posts, cursor, hasMore } = (await read(`cursor=${body.cursor}`)).body;
+  expect([posts, cursor, hasMore]).toEqual([[], body.cursor, false]);
+
+  expect((await read('cursor=nothing')).status).toBe(400);
+  expect((await read('')).status).toBe(400);
+  for (const id of ids) {
+    await call('DELETE', `${API}/posts/${id}`, { org });
+  }
+};
+
+beforeAll(async () => {
+  await setUp();
+  changes = readChanges();
+  changes.catch(() => {});
+});
+afterEach(() => networks.forgetRules());
 afterAll(async () => {
   redis.disconnect();
   await tearDown();
@@ -117,15 +166,13 @@ describe('organizations', () => {
 
   it('are listed, found by externalId and renamed', async () => {
     const list = (await call('GET', `${API}/organizations`)).body;
-    expect(list.total).toBe(2);
-    expect(list.organizations.map((o: any) => o.externalId)).toEqual([
-      'client-1',
-      'client-2',
-    ]);
+    const names = list.organizations.map((o: any) => o.externalId);
+    expect(names.sort()).toEqual(['changes', 'client-1', 'client-2']);
+    expect([list.total, list.hasMore]).toEqual([3, false]);
 
     const page = (await call('GET', `${API}/organizations?limit=1&page=1`)).body;
-    expect(page.organizations.map((o: any) => o.id)).toEqual([two]);
-    expect(page.hasMore).toBe(false);
+    expect(page.organizations).toEqual([list.organizations[1]]);
+    expect(page.hasMore).toBe(true);
 
     const found = await call('GET', `${API}/organizations?externalId=client-2`);
     expect(found.body.organizations.map((o: any) => o.id)).toEqual([two]);
@@ -398,7 +445,7 @@ describe('connecting with OAuth', () => {
       error: 'connect_failed',
     });
     expect(networks.to('www.linkedin.com')).toEqual([]);
-    expect(await redis.keys(`*${state}*`)).toEqual([`platformReturn:${state}`]);
+    expect((await redis.keys(`*${state}*`)).sort()).toEqual([`platformClaim:${state}`, `platformReturn:${state}`]);
   });
 
   it('runs one of two callbacks that arrive together', async () => {
@@ -410,6 +457,27 @@ describe('connecting with OAuth', () => {
     expect(results[1]).toEqual(results[0]);
     expect(results[2]).toEqual(results[0]);
     await call('DELETE', `${API}/integrations/${results[0].integrationId}`, { org: one });
+  });
+
+  // a network that takes its time: the second answer never says that it failed
+  it('says that a connection goes on when it is asked again meanwhile', async () => {
+    const { url } = (await authorize(one)).body;
+    let answer = () => {};
+    const release = networks.on(async ({ path }) => {
+      if (path.endsWith('/me/permissions')) {
+        await new Promise<void>((done) => (answer = done));
+      }
+      return undefined;
+    });
+    const first = comeBack(url);
+    await until('the network', () => networks.to('graph.facebook.com', 'GET', '/me/permissions').length > 1);
+    expect(await comeBack(url)).toMatchObject({ status: 'processing', state: STATE });
+    answer();
+    release();
+    const result = await first;
+    expect(result.status).toBe('select');
+    expect(await comeBack(url)).toEqual(result);
+    await call('DELETE', `${API}/integrations/${result.integrationId}`, { org: one });
   });
 
   it('comes back to Creatia when the permission to connect ran out', async () => {
@@ -437,7 +505,19 @@ describe('connecting with OAuth', () => {
     expect((await call('GET', `${API}/integrations/${page}`, { org: one })).body).toMatchObject({
       inBetweenSteps: true,
       identifier: 'facebook',
+      disabled: true,
+      confirmed: false,
     });
+
+    // the link works in any browser: until Creatia says that it was the person
+    // of its session, nobody goes on with it
+    const refused = { status: 409, body: { code: 'not_confirmed' } };
+    expect(await call('GET', `${API}/integrations/${page}/options`, { org: one })).toMatchObject(refused);
+    expect(await call('POST', `${API}/integrations/${page}/enable`, { org: one })).toMatchObject(refused);
+    expect(await confirm(one, page, 'the-state-of-another-session')).toMatchObject({ status: 409, body: { code: 'state_mismatch' } });
+    expect((await confirm(two, page)).status).toBe(404);
+    expect((await confirm(one, page)).body).toMatchObject({ id: page, confirmed: true, disabled: false });
+    expect((await confirm(one, page)).status).toBe(200);
 
     const { options } = (await call('GET', `${API}/integrations/${page}/options`, { org: one })).body;
     expect(options.map((o: any) => [o.id, o.name, o.disabledReason])).toEqual([
@@ -470,6 +550,7 @@ describe('connecting with OAuth', () => {
 
   it('lists the options again when they are not saved anymore', async () => {
     const { integrationId } = await comeBack((await authorize(two)).body.url);
+    await confirm(two, integrationId);
     const path = `${API}/integrations/${integrationId}/options`;
     const saved = (await call('GET', path, { org: two })).body;
     expect(saved.options).toHaveLength(3);
@@ -482,6 +563,7 @@ describe('connecting with OAuth', () => {
   it('keeps the channel when its page is chosen again', async () => {
     const { integrationId } = await comeBack((await authorize(one)).body.url);
     expect(integrationId).not.toBe(page);
+    await confirm(one, integrationId);
     const chosen = await call('POST', `${API}/integrations/${integrationId}/options`, {
       org: one,
       body: { optionId: 'page-1' },
@@ -494,11 +576,39 @@ describe('connecting with OAuth', () => {
     await prisma.integration.update({ where: { id: page }, data: { refreshNeeded: true } });
     const { url } = (await authorize(one, { refresh: page })).body;
     expect(await comeBack(url)).toMatchObject({ status: 'connected', integrationId: page });
+    // it was already here: it only got its credentials
     expect((await call('GET', `${API}/integrations/${page}`, { org: one })).body).toMatchObject({
       refreshNeeded: false,
       inBetweenSteps: false,
       internalId: 'page-1',
+      confirmed: true,
+      disabled: false,
     });
+  });
+
+  // LinkedIn has no page to choose: it would be ready to publish
+  it('does not let a new account work, nor keeps it, until it is confirmed', async () => {
+    const connect = async () =>
+      (await comeBack((await authorize(two, { integration: 'linkedin' })).body.url, undefined, 'linkedin')).integrationId;
+    const id = await connect();
+    const post = await create(two, makePost(id, 'Not mine', {}));
+    expect((await inState(post, 'ERROR', two)).errorCode).toBe('channel_disabled');
+    expect(networks.to('api.linkedin.com', 'POST', '/rest/posts')).toEqual([]);
+
+    // nobody came back in a day
+    await prisma.platformUnconfirmedChannel.update({ where: { integrationId: id }, data: { createdAt: new Date(Date.now() - 25 * 3600 * 1000) } });
+    const { PlatformOrganizationsRepository } = require('@gitroom/nestjs-libraries/platform/platform.organizations.repository');
+    const model = { model: prisma };
+    await new PlatformOrganizationsRepository(model, model, model).discardUnconfirmedChannels(new Date(Date.now() - 24 * 3600 * 1000));
+    expect((await call('GET', `${API}/integrations/${id}`, { org: two })).status).toBe(404);
+    expect(await prisma.integration.findUniqueOrThrow({ where: { id } })).toMatchObject({ token: '', refreshToken: '' });
+
+    // the same account again is a new one, and connecting it once more is not
+    expect(await connect()).toBe(id);
+    expect((await confirm(two, id)).body.disabled).toBe(false);
+    expect(await connect()).toBe(id);
+    expect((await call('GET', `${API}/integrations/${id}`, { org: two })).body).toMatchObject({ confirmed: true, disabled: false });
+    await call('DELETE', `${API}/integrations/${id}`, { org: two });
   });
 
   it('comes back with an error when it is another account, again and again', async () => {
@@ -573,6 +683,19 @@ describe('the plan', () => {
 
     const { id } = await insertChannel(client, 'facebook', 'token');
     expect((await withPlans('/integrations/authorize', { ...authorization, refresh: id })).status).toBe(200);
+  });
+
+  // MIGRATE_PROVIDERS=linkedin:threads in that backend
+  it('of a network that is being replaced is for the panel', async () => {
+    const client = await newOrganization('migrating');
+    const { id } = await insertChannel(client, 'linkedin', 'token');
+    const response = await fetch(`http://127.0.0.1:3300${API}/integrations/authorize`, {
+      method: 'POST',
+      headers: { Authorization: SUPER_KEY, 'X-Postiz-Org': client, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ integration: 'linkedin', redirectUrl: REDIRECT, state: STATE, refresh: id }),
+    });
+    expect([response.status, (await response.json()).code]).toEqual([409, 'network_replaced']);
+    expect(await prisma.integration.findUniqueOrThrow({ where: { id } })).toMatchObject({ providerIdentifier: 'linkedin' });
   });
 });
 
@@ -879,10 +1002,14 @@ describe('publishing', () => {
   it('validates like it creates, without creating', async () => {
     const good = blogPost(blogOne, 'Valid', { type: 'schedule', date: inSeconds(86400) });
     const [item] = good.posts;
-    const media = (path: string) => ({
+    const media = (path: string, id = 'm') => ({
       ...good,
-      posts: [{ ...item, value: [{ content: 'x', image: [{ id: 'm', path }] }] }],
+      posts: [{ ...item, value: [{ content: 'x', image: [{ id, path }] }] }],
     });
+    const foreign = (
+      await call('POST', `${API}/upload-by-reference`, { org: two, body: { url: 'https://media.fake.test/theirs.png' } })
+    ).body.id;
+    const theirs = await create(two, blogPost(blogTwo, 'Theirs', { type: 'draft' }));
     const bodies: [string, object, boolean][] = [
       ['valid', good, true],
       ['with media', media('https://media.fake.test/a.png'), true],
@@ -892,13 +1019,16 @@ describe('publishing', () => {
       ['no posts', { ...good, posts: [] }, false],
       ['a media that is not a file', media('https://media.fake.test/a.exe'), false],
       ['no date', { ...good, date: undefined }, false],
+      ['posts are not a list', { ...good, posts: { 0: item } }, false],
+      ['the media of somebody else', media('https://media.fake.test/a.png', foreign), false],
+      ['a post of somebody else', { ...good, posts: [{ ...item, value: [{ ...item.value[0], id: theirs }] }] }, false],
       ['the channel of somebody else', { ...good, posts: [{ ...item, integration: { id: blogTwo } }] }, false],
     ];
 
     const state = async () => [
       await prisma.post.count(),
       await prisma.tagsPosts.count(),
-      runningWorkflows('platform').map(({ execution }) => execution.workflowId).filter((id) => id.startsWith('post_')).sort(),
+      await prisma.platformPublication.count(),
     ];
     const before = await state();
     const validated: Record<string, boolean> = {};
@@ -937,41 +1067,9 @@ describe('publishing', () => {
     expect((await call('GET', path, { org: one })).body.comments).toHaveLength(1);
   });
 
-  it('gives every change once a post is read, without skipping one', async () => {
-    const ids: string[] = [];
-    for (const title of ['A', 'B', 'C']) {
-      ids.push(await create(one, blogPost(blogOne, `Change ${title}`, { type: 'draft' })));
-    }
-    const since = new Date(
-      (await prisma.post.findUnique({ where: { id: ids[0] } }))!.updatedAt.getTime() - 1
-    ).toISOString();
-    const read = (query: string) =>
-      call('GET', `${API}/posts/changes?limit=1&${query}`, { org: one });
-
-    // the last seconds are left out on purpose
-    await until('the first change', async () => (await read(`since=${since}`)).body.posts.length, 30);
-    const seen: string[] = [];
-    let { body } = await read(`since=${since}`);
-    seen.push(body.posts[0].id);
-    expect(seen).toEqual([ids[0]]);
-
-    // the one that was just read moves to the end
-    await call('PUT', `${API}/posts/${ids[0]}/date`, { org: one, body: { date: inSeconds(90000) } });
-    await until('every change', async () => {
-      ({ body } = await read(`cursor=${body.cursor}`));
-      seen.push(...body.posts.map((p: any) => p.id));
-      return seen.length >= 4;
-    }, 30);
-    expect(seen).toEqual([ids[0], ids[1], ids[2], ids[0]]);
-    const { posts, cursor, hasMore } = (await read(`cursor=${body.cursor}`)).body;
-    expect([posts, cursor, hasMore]).toEqual([[], body.cursor, false]);
-
-    expect((await read('cursor=nothing')).status).toBe(400);
-    expect((await read('')).status).toBe(400);
-    for (const id of ids) {
-      await call('DELETE', `${API}/posts/${id}`, { org: one });
-    }
-  });
+  // it takes two minutes of waiting: it runs from the beginning, with a client of
+  // its own
+  it('gives every change once a post is read, without skipping one', () => changes);
 });
 
 describe('deleting an organization', () => {

@@ -89,6 +89,11 @@ export class FakeNetworks {
     };
   }
 
+  // What a test that failed left behind
+  forgetRules() {
+    this.rules = [];
+  }
+
   to(host: string, method = '', path: string | RegExp = '') {
     return this.requests.filter(
       (request) =>

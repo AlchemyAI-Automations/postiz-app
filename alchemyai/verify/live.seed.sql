@@ -19,5 +19,8 @@ insert into "Post" (id, state, "publishDate", "organizationId", "integrationId",
   ('failed', 'ERROR', '2026-01-02', 'live', 'linkedin', '<p>failed</p>', 'group-3', '{"__type":"linkedin"}', '[]', now(), null, null, 'Refresh channel needed', null),
   ('repeating', 'PUBLISHED', '2026-01-03', 'live', 'facebook', '<p>repeats</p>', 'group-4', '{"__type":"facebook"}', '[]', now(), '98', 'https://facebook.com/98', null, 3650),
   ('draft', 'DRAFT', '2099-01-01', 'live', 'instagram', '<p>draft</p>', 'group-5', '{"__type":"instagram","post_type":"post"}', '[{"id":"media-1","path":"https://media.fake.test/own.png"}]', now(), null, null, null, null);
-insert into "Webhooks" (id, name, "organizationId", url, "updatedAt") values ('webhook', 'Hook', 'live', 'https://hooks.fake.test/' || :'name', now());
+insert into "Webhooks" (id, name, "organizationId", url, "updatedAt") values
+  ('webhook', 'Hook', 'live', 'https://hooks.fake.test/' || :'name', now()),
+  ('filtered', 'Only the page', 'live', 'https://hooks.fake.test/' || :'name' || '/page', now());
+insert into "IntegrationsWebhooks" ("integrationId", "webhookId") values ('facebook', 'filtered');
 insert into "Tags" (id, name, color, "orgId", "updatedAt") values ('tag', 'News', '#00f', 'live', now());

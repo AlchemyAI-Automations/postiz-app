@@ -1,11 +1,12 @@
 # Everything a change of this fork has to pass, on the shared Linux box (`offload fork`): types and builds of the
 # backend and the orchestrator, types of the frontend, the schema over the one of origin/main with data, the fork
 # tests, the deploy script, and end to end against real servers: an instance like the live one, with none of the new
-# variables and next to one of origin/main, and the platform API of Creatia. The networks are fake.
+# variables and next to one of origin/main, the platform API of Creatia, and what one version left half done for the
+# other one. The networks are fake.
 # It never talks to our services: every address and key below is fake, and the run has no network.
 # on: linux
 # image: node:22-bookworm
-# memory: 20g
+# memory: 9g
 # cpus: 12
 # minutes: 60
 (apt-get update && apt-get install -y --no-install-recommends postgresql redis-server openssl) > /tmp/apt.log 2>&1 || { tail -20 /tmp/apt.log; exit 1; }
@@ -34,14 +35,18 @@ fi
 # --- run
 . alchemyai/verify/env.sh
 step schema upgrade_schema
+# two at a time: the four together need more memory than all the servers after them
+export NODE_OPTIONS=--max-old-space-size=3072
 step build-backend pnpm run build:backend &
 step build-orchestrator pnpm run build:orchestrator &
+wait
 step build-base build_base &
 step types-frontend frontend_types &
 wait
+unset NODE_OPTIONS
 step fork-tests pnpm exec jest -c alchemyai/jest.config.js --ci
-step deploy-script bash alchemyai/verify/deploy.test.sh
 step serve serve_all
+step deploy-script bash alchemyai/verify/deploy.test.sh
 step live-instance pnpm exec jest -c alchemyai/jest.e2e.config.js --ci --runInBand --forceExit live-instance
 step platform-api pnpm exec jest -c alchemyai/jest.e2e.config.js --ci --runInBand --forceExit platform-api
 step isolation pnpm exec jest -c alchemyai/jest.e2e.config.js --ci --runInBand --forceExit isolation

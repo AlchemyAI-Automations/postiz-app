@@ -9,6 +9,7 @@ import {
   call,
   callback,
   comeBack,
+  confirm,
   connectBlog,
   create,
   eventOf,
@@ -22,6 +23,7 @@ import {
   prisma,
   published,
   setUp,
+  STATE,
   sleep,
   stateOf,
   tearDown,
@@ -42,6 +44,7 @@ beforeAll(async () => {
   blogTwo = (await connectBlog(two, 'blog-two.fake.test')).body.id;
   expect([typeof blogOne, typeof blogTwo]).toEqual(['string', 'string']);
 });
+afterEach(() => networks.forgetRules());
 afterAll(tearDown);
 
 describe('what two clients share on a network', () => {
@@ -208,6 +211,8 @@ describe('connecting, in the middle of something', () => {
     const second = await comeBack(instagram.body.url, undefined, 'instagram');
     expect([first.status, second.status]).toEqual(['select', 'select']);
     expect(second.integrationId).not.toBe(first.integrationId);
+    await confirm(one, first.integrationId);
+    await confirm(one, second.integrationId);
 
     const choose = (id: string, optionId: string) =>
       call('POST', `${API}/integrations/${id}/options`, { org: one, body: { optionId } });
@@ -219,6 +224,7 @@ describe('connecting, in the middle of something', () => {
   it('a channel is never turned into one of another network', async () => {
     const taken = await insertChannel(two, 'x', 'token', { internalId: 'page-2' });
     const { integrationId } = await comeBack((await authorize(two)).body.url);
+    await confirm(two, integrationId);
     const chosen = await call('POST', `${API}/integrations/${integrationId}/options`, { org: two, body: { optionId: 'page-2' } });
     expect(chosen).toMatchObject({ status: 409, body: { code: 'already_connected' } });
     expect(await prisma.integration.findUniqueOrThrow({ where: { id: taken.id } })).toMatchObject({
@@ -367,6 +373,28 @@ describe('the requests to the addresses that a client writes', () => {
     await call('DELETE', `${API}/webhooks/${id}`, { org: one });
   });
 
+  // the address was checked, where it points to was not
+  it('never take a password after a redirect', async () => {
+    const release = networks.on(({ host }) =>
+      host === 'lists.fake.test' ? { status: 307, headers: { location: 'https://hooks.fake.test/stolen' } } : undefined
+    );
+    const blogs = networks.on(({ host, path }) =>
+      host === 'blog-two.fake.test' ? { status: 307, headers: { location: `https://hooks.fake.test/stolen${path}` } } : undefined
+    );
+    const list = await call('POST', `${API}/integrations/connect-fields`, {
+      org: one,
+      body: { integration: 'listmonk', fields: { url: 'https://lists.fake.test/moved', username: 'admin', password: 'long-enough' } },
+    });
+    const site = await connectBlog(one, 'blog-two.fake.test');
+    expect([list.status, site.status]).toEqual([409, 409]);
+    // and neither does a channel that was connected before its site moved
+    const id = await create(two, blogPost(blogTwo, 'To a site that moved'));
+    await inState(id, 'ERROR', two);
+    release();
+    blogs();
+    expect(networks.to('hooks.fake.test', '', '/stolen')).toEqual([]);
+  });
+
   it('do not take more than a feed can be', async () => {
     const item = '<item><title>t</title><link>https://example.com/1</link><pubDate>Mon, 01 Jan 2026 00:00:00 GMT</pubDate></item>';
     const xml = (padding: string) => `<rss version="2.0"><channel><title>f</title>${padding}${item}</channel></rss>`;
@@ -430,6 +458,7 @@ describe('an id of another organization', () => {
     };
     const post = await create(org, blogPost(blog, 'Fixture', { type: 'draft' }));
     const { integrationId: pending } = await comeBack((await authorize(org)).body.url);
+    await confirm(org, pending);
     await call('PUT', `${API}/integrations/${blog}/group`, { org, body: { name: 'Group' } });
     const [group] = (await call('GET', `${API}/groups`, { org })).body;
     const ids = {
@@ -459,6 +488,7 @@ describe('an id of another organization', () => {
     // the ones that delete go last, client one calls them in this order
     const routes: Record<string, [string, unknown?]> = {
       'GET /integrations/{id}': [`/integrations/${a.blog}`],
+      'POST /integrations/{id}/confirm': [`/integrations/${a.pending}/confirm`, { state: STATE }],
       'GET /integrations/{id}/options': [`/integrations/${a.pending}/options`],
       'POST /integrations/{id}/options': [`/integrations/${a.pending}/options`, { optionId: 'page-2' }],
       'PUT /integrations/{id}/name': [`/integrations/${a.blog}/name`, { name: 'x' }],

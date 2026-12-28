@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { PrismaClient } from '@prisma/client';
 import { Client } from 'pg';
@@ -200,6 +200,10 @@ export async function comeBack(
   return Object.fromEntries(new URL(body.platformRedirect).searchParams);
 }
 
+// What Creatia does with the answer, after looking at the session of the person
+export const confirm = (org: string, id: string, state = STATE) =>
+  call('POST', `${API}/integrations/${id}/confirm`, { org, body: { state } });
+
 // A channel of one of the networks that publish today, as if it was connected
 export const insertChannel = (
   organizationId: string,
@@ -247,44 +251,37 @@ export async function holding<T>(
   }
 }
 
-// The orchestrator of an instance goes down (whatever it was doing is lost,
-// like in a crash) and comes back
-export async function withoutWorker(name: string, run: () => Promise<void>) {
-  const pidFile = `/tmp/${name}-orchestrator.pid`;
-  process.kill(Number(readFileSync(pidFile, 'utf8')), 'SIGKILL');
+// The two servers of an instance (alchemyai/verify/env.sh). Whatever they were
+// doing when they stop is lost, like in a crash
+type Part = 'backend' | 'orchestrator';
+export const stop = (name: string, part: Part) =>
+  process.kill(Number(readFileSync(`/tmp/${name}-${part}.pid`, 'utf8')), 'SIGKILL');
+
+export async function start(name: string, part: Part, port: number) {
+  const child = spawn('bash', [`/tmp/${name}-${part}.sh`], {
+    detached: true,
+    stdio: 'ignore',
+  });
+  child.unref();
+  writeFileSync(`/tmp/${name}-${part}.pid`, String(child.pid));
+  await until(
+    `${name} ${part}`,
+    () =>
+      fetch(`http://127.0.0.1:${port}/${part === 'backend' ? '' : 'health/status'}`)
+        .then(({ ok }) => ok)
+        .catch(() => false),
+    120
+  );
+}
+
+export async function withoutWorker(run: () => Promise<void>) {
+  stop('platform', 'orchestrator');
   try {
     await run();
   } finally {
-    const child = spawn('bash', [`/tmp/${name}-orchestrator.sh`], {
-      detached: true,
-      stdio: 'ignore',
-    });
-    child.unref();
-    writeFileSync(pidFile, String(child.pid));
-    await until(
-      'the orchestrator',
-      () =>
-        fetch('http://127.0.0.1:3002/health/status')
-          .then(({ ok }) => ok)
-          .catch(() => false),
-      120
-    );
+    await start('platform', 'orchestrator', 3002);
   }
 }
-
-export const runningWorkflows = (namespace: string) =>
-  JSON.parse(
-    execFileSync('temporal', [
-      'workflow',
-      'list',
-      '--namespace',
-      namespace,
-      '--query',
-      'ExecutionStatus="Running"',
-      '--output',
-      'json',
-    ]).toString() || '[]'
-  ) as { execution: { workflowId: string } }[];
 
 export async function seedOrganizations() {
   const owner = (email: string, isSuperAdmin: boolean) => ({

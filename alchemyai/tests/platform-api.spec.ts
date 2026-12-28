@@ -14,6 +14,7 @@ jest.mock(
 import { PlatformConnectSession } from '@gitroom/nestjs-libraries/platform/platform.connect.session';
 import {
   describePostError,
+  INTERRUPTED_MESSAGE,
   ORGANIZATION_PAUSED_MESSAGE,
   redactForClient,
 } from '@gitroom/nestjs-libraries/platform/platform.post.error';
@@ -102,7 +103,7 @@ describe('what a failure says', () => {
     expect(describePostError('Refresh channel needed', null).errorCode).toBe('channel_reconnect_needed');
     expect(describePostError('Channel disabled', null).errorCode).toBe('channel_disabled');
     expect(describePostError('No Post', null).errorCode).toBe('post_unavailable');
-    expect(describePostError('x', ORGANIZATION_PAUSED_MESSAGE).errorCode).toBe('organization_paused');
+    expect(describePostError(ORGANIZATION_PAUSED_MESSAGE, null).errorCode).toBe('organization_paused');
   });
 
   it('separates a rejection from an answer that never came', () => {
@@ -116,6 +117,10 @@ describe('what a failure says', () => {
     expect(
       describePostError(JSON.stringify({ cause: { timeoutType: 'HEARTBEAT' } }), null).errorCode
     ).toBe('unconfirmed');
+    expect(describePostError(INTERRUPTED_MESSAGE, null).errorCode).toBe('unconfirmed');
+    // the providers say it as if the network had refused it
+    const warning = 'X may have already published this post, please check your account before posting again';
+    expect(describePostError(failure('bad_body', warning), warning).errorCode).toBe('unconfirmed');
     expect(describePostError(failure('refresh_token', ''), null).errorCode).toBe(
       'channel_reconnect_needed'
     );
