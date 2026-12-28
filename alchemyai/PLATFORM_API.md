@@ -447,7 +447,17 @@ Each one: `GET` lists, `POST` creates, `PUT /:id` changes, `DELETE /:id` answers
 | `POST /webhooks/:id/test` | | `{ "delivered": true, "status": 200 }` |
 | `GET`, `PUT /settings/shortlink` | `{ "shortlink": "ASK" }`, `YES` or `NO` | Only a preference: `shortLink` in `POST /posts` decides |
 
-The address of a webhook and of a feed must be `https` and public.
+The lists come inside a key with the name of the route. `POST` and `PUT` answer one item with the same shape:
+
+```json
+{ "tags": [{ "id": "…", "name": "News", "color": "#00f" }] }
+{ "sets": [{ "id": "…", "name": "Launch", "content": "…", "createdAt": "…", "updatedAt": "…" }] }
+{ "signatures": [{ "id": "…", "content": "…", "autoAdd": true, "createdAt": "…" }] }
+{ "autoposts": [{ "id": "…", "title": "Blog", "url": "https://…", "lastUrl": "", "active": true, "content": "New:", "onSlot": false, "syncLast": false, "addPicture": false, "generateContent": false, "integrations": [{ "id": "cm…" }], "createdAt": "…", "updatedAt": "…" }] }
+{ "webhooks": [{ "id": "…", "name": "CRM", "url": "https://…", "integrations": [{ "id": "cm…", "name": "My page", "picture": null }], "createdAt": "…" }] }
+```
+
+Errors: 404 when the id, or one of the `integrations`, is not of the organization; 400 when the body is not valid. The address of a webhook and of a feed must be `https` and public.
 
 ## Events
 
