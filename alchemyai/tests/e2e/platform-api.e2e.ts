@@ -556,6 +556,10 @@ describe('the plan', () => {
       return { status: response.status, body: await response.json() };
     };
     const client = await newOrganization('without-a-plan');
+    // the key that calls needs one, the client that it acts as does not
+    await prisma.subscription.create({
+      data: { organizationId: 'super', subscriptionTier: 'ULTIMATE', period: 'YEARLY', totalChannels: 100 },
+    });
     const authorization = { integration: 'facebook', redirectUrl: REDIRECT, state: STATE };
     const refused = { status: 402, body: { code: 'plan_limit' } };
     expect(await withPlans('/integrations/authorize', authorization)).toMatchObject(refused);
