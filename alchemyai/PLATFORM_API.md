@@ -163,7 +163,7 @@ The organization has **no users and no API key**. Nothing that connects or publi
 - **Nothing goes out late.** What expired during the pause ends in that same `ERROR`, at the latest when it is resumed, also if the workers were down the whole time. To send one of those posts, `PUT /posts/:id/date` with `republish: true`.
 - **A post that repeats** loses the dates of the pause and stops there: it is in `ERROR` like the others, and a new date starts it again.
 - **Connecting is refused** with 409 `organization_paused`, also through a link that was given before the pause, and also choosing a page.
-- The autoposts and the plugs (automatic reposts and comments) stop, and start again on resume.
+- The autoposts stop, and start again on resume. The plugs (automatic reposts and comments) that had their turn in the pause are not made up for.
 - Everything else works: posts can be prepared, and those scheduled for after the pause go out normally.
 
 A request that is already on its way to the network when the pause arrives cannot be taken back.

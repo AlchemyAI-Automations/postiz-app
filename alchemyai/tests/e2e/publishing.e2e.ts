@@ -249,6 +249,56 @@ describe('a pause', () => {
     await call('DELETE', `${API}/posts/${repeating}`, { org });
   });
 
+  // saving one while it is paused starts its workflow anyway
+  it('does not read the feed of an autopost until it is over', async () => {
+    const client = await newOrganization('paused-feed');
+    await connectBlog(client, 'blog-two.fake.test');
+    const save = (name: string) =>
+      call('POST', `${API}/autoposts`, {
+        org: client,
+        body: {
+          title: name, url: `https://feeds.fake.test/${name}`, active: true, onSlot: false,
+          syncLast: false, addPicture: false, generateContent: false, integrations: [],
+        },
+      });
+    const reads = (name: string) => networks.to('feeds.fake.test', 'GET', `/${name}`).length;
+    await pause(client);
+    expect((await save('while-paused')).body.active).toBe(true);
+    await sleep(10_000);
+    const early = reads('while-paused');
+    await resume(client);
+    await save('afterwards');
+    await until('the feed', () => reads('afterwards'), 30);
+    expect(early).toBe(0);
+  });
+
+  // a plug runs hours after its post, with what it was then. Its activity looks
+  // it up again with this query, that is run here over the same database
+  it('or a change of mind stops a plug that was already waiting', async () => {
+    const { IntegrationRepository } = require('@gitroom/nestjs-libraries/database/prisma/integrations/integration.repository');
+    const model = { model: prisma };
+    const encryption = { decryptFields: async (value: unknown) => value };
+    const repository = new IntegrationRepository(model, model, model, model, model, model, encryption, model);
+
+    const client = await newOrganization('paused-plug');
+    const x = await insertChannel(client, 'x', 'token:secret');
+    const { id } = await prisma.plugs.create({
+      data: { organizationId: client, integrationId: x.id, plugFunction: 'autoRepostPost', data: '[]', activated: true },
+    });
+    const isThere = async () => !!(await repository.getPlug(id));
+    const seen: Record<string, boolean> = { usual: await isThere() };
+    await pause(client);
+    seen.paused = await isThere();
+    await resume(client);
+    seen.resumed = await isThere();
+    await call('PUT', `${API}/integrations/${x.id}/plugs/${id}/active`, { org: client, body: { active: false } });
+    seen.inactive = await isThere();
+    await prisma.plugs.update({ where: { id }, data: { activated: true } });
+    await prisma.integration.update({ where: { id: x.id }, data: { deletedAt: new Date() } });
+    seen.deletedChannel = await isThere();
+    expect(seen).toEqual({ usual: true, paused: false, resumed: true, inactive: false, deletedChannel: false });
+  });
+
   it('leaves the other clients alone', async () => {
     const other = await newOrganization('not-paused');
     const channel = (await connectBlog(other, 'blog-two.fake.test')).body.id;

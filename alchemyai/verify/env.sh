@@ -19,7 +19,7 @@ finish() {
     [ ! -s "/tmp/$name.log" ] || echo "$name · $(grep -E '^Tests:' "/tmp/$name.log")"
   done
   if [ -e /tmp/failed ]; then
-    for name in platform live-head live-base; do
+    for name in platform plans live-head live-base; do
       for part in backend orchestrator; do
         [ ! -s "/tmp/$name-$part.log" ] || { echo "--- $name $part"; grep -iE 'error|exception' "/tmp/$name-$part.log" | grep -v 'Mapped {' | tail -15 | cut -c1-300; }
       done
@@ -92,7 +92,7 @@ frontend_types() {
   NODE_OPTIONS=--max-old-space-size=8192 pnpm exec tsc --noEmit --incremental false -p apps/frontend/tsconfig.json
 }
 
-# name, root, database, redis database, first port; the variables that only the platform has go before the call.
+# name, root, database, redis database, first port, without-worker; the variables that only the platform has go before the call.
 serve() {
   local name=$1 root=$2 port=$5
   local settings=(
@@ -111,7 +111,7 @@ serve() {
   printf 'cd %q && exec env %s node --experimental-require-module dist/apps/orchestrator/src/main.js >> /tmp/%s-orchestrator.log 2>&1\n' \
     "$root/apps/orchestrator" "$(printf '%q ' "${PLATFORM[@]}" "${settings[@]}")" "$name" > "/tmp/$name-orchestrator.sh"
   (cd "$root/apps/backend" && env "${PLATFORM[@]}" "${settings[@]}" node --experimental-require-module dist/apps/backend/src/main.js > "/tmp/$name-backend.log" 2>&1 & echo $! > "/tmp/$name-backend.pid")
-  (bash "/tmp/$name-orchestrator.sh" & echo $! > "/tmp/$name-orchestrator.pid")
+  [ "${6:-}" = without-worker ] || (bash "/tmp/$name-orchestrator.sh" & echo $! > "/tmp/$name-orchestrator.pid")
 }
 
 serve_all() {
@@ -127,8 +127,11 @@ serve_all() {
     DUB_TOKEN=fake-dub-token DUB_API_ENDPOINT=https://dub.fake.test DUB_SHORT_LINK_DOMAIN=dub.fake.test
   )
   serve platform "$PWD" platform 3 3000
+  # the same clients, with plans that limit the channels
+  PLATFORM+=(STRIPE_PUBLISHABLE_KEY=fake STRIPE_SECRET_KEY=fake)
+  serve plans "$PWD" platform 3 3300 without-worker
   for _ in $(seq 1 150); do
-    node -e 'Promise.all([3000, 3002, 3100, 3102, 3200, 3202].map((p) => fetch(`http://127.0.0.1:${p}/${p % 100 ? "health/status" : ""}`))).then((r) => process.exit(r.every((x) => x.ok) ? 0 : 1)).catch(() => process.exit(1))' && { echo 'the three instances are up'; return 0; }
+    node -e 'Promise.all([3000, 3002, 3100, 3102, 3200, 3202, 3300].map((p) => fetch(`http://127.0.0.1:${p}/${p % 100 ? "health/status" : ""}`))).then((r) => process.exit(r.every((x) => x.ok) ? 0 : 1)).catch(() => process.exit(1))' && { echo 'every instance is up'; return 0; }
     sleep 1
   done
   tail -30 /tmp/*-backend.log /tmp/*-orchestrator.log /tmp/temporal.log; return 1

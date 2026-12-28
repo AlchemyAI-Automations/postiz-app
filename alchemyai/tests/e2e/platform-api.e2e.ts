@@ -16,7 +16,9 @@ import {
   getPost,
   inSeconds,
   inState,
+  insertChannel,
   networks,
+  newOrganization,
   NORMAL_KEY,
   prisma,
   published,
@@ -25,6 +27,7 @@ import {
   setUp,
   STATE,
   stateOf,
+  SUPER_KEY,
   tearDown,
   until,
 } from './support';
@@ -537,6 +540,35 @@ describe('connecting with OAuth', () => {
       inBetweenSteps: false,
       organizationId: 'super',
     });
+  });
+});
+
+// The same database behind a backend with Stripe, where the plan says how many
+// channels an organization can have: one that has no plan has none
+describe('the plan', () => {
+  it('limits every way to connect, but not connecting again', async () => {
+    const withPlans = async (path: string, body?: object) => {
+      const response = await fetch(`http://127.0.0.1:3300${API}${path}`, {
+        method: body ? 'POST' : 'GET',
+        headers: { Authorization: SUPER_KEY, 'X-Postiz-Org': client, 'Content-Type': 'application/json' },
+        body: body && JSON.stringify(body),
+      });
+      return { status: response.status, body: await response.json() };
+    };
+    const client = await newOrganization('without-a-plan');
+    const authorization = { integration: 'facebook', redirectUrl: REDIRECT, state: STATE };
+    const refused = { status: 402, body: { code: 'plan_limit' } };
+    expect(await withPlans('/integrations/authorize', authorization)).toMatchObject(refused);
+    expect(
+      await withPlans('/integrations/connect-fields', {
+        integration: 'wordpress',
+        fields: { domain: 'https://blog-one.fake.test', username: 'editor', password: secrets.blogPassword },
+      })
+    ).toMatchObject(refused);
+    expect(await prisma.integration.count({ where: { organizationId: client } })).toBe(0);
+
+    const { id } = await insertChannel(client, 'facebook', 'token');
+    expect((await withPlans('/integrations/authorize', { ...authorization, refresh: id })).status).toBe(200);
   });
 });
 
