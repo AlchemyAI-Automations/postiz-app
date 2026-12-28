@@ -10,6 +10,7 @@ import {
   Put,
   Query,
   UploadedFile,
+  UseFilters,
   UseGuards,
   UseInterceptors,
 } from '@nestjs/common';
@@ -62,9 +63,12 @@ import { ResetCreditsDto } from '@gitroom/nestjs-libraries/dtos/billing/reset.cr
 import { SubscriptionService } from '@gitroom/nestjs-libraries/database/prisma/subscriptions/subscription.service';
 import dayjs from 'dayjs';
 import { isAllowedUploadPath } from '@gitroom/helpers/utils/valid.url.path';
+import { connectionState } from '@gitroom/nestjs-libraries/platform/platform.connection.state';
+import { PlatformNotFoundFilter } from '@gitroom/backend/public-api/platform/platform.exception.filter';
 
 @ApiTags('Public API')
 @Controller('/public/v1')
+@UseFilters(PlatformNotFoundFilter) // AlchemyAI: 404 for an id of another organization
 export class PublicIntegrationsController {
   constructor(
     private _integrationService: IntegrationService,
@@ -330,6 +334,16 @@ export class PublicIntegrationsController {
         identifier: integration.providerIdentifier,
         picture: integration.picture,
         disabled: integration.disabled,
+        // AlchemyAI: refreshNeeded, inBetweenSteps and tokenExpiration
+        ...connectionState(
+          integration,
+          this._integrationService.needsPageSelection(
+            integration,
+            this._integrationManager.getSocialIntegration(
+              integration.providerIdentifier
+            )
+          )
+        ),
         profile: integration.profile,
         customer: integration.customer
           ? {
