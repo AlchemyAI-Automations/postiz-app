@@ -990,8 +990,9 @@ describe('deleting an organization', () => {
     expect((await call('DELETE', path)).body).toEqual({ id: two, deleted: true });
     expect((await call('GET', path)).status).toBe(404);
     expect((await call('GET', `${API}/integrations`, { org: two })).status).toBe(404);
-    expect((await call('GET', `${API}/organizations`)).body.total).toBe(1);
-    expect((await call('GET', `${API}/organizations?includeDeleted=true`)).body.total).toBe(2);
+    const total = async (query: string) =>
+      (await call('GET', `${API}/organizations?externalId=client-2${query}`)).body.total;
+    expect([await total(''), await total('&includeDeleted=true')]).toEqual([0, 1]);
     // a link that was given before
     expect(await comeBack(link)).toMatchObject({ status: 'error', state: STATE });
     expect(await prisma.integration.count({ where: { organizationId: two, deletedAt: null } })).toBe(0);
