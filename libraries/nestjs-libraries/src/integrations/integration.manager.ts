@@ -38,10 +38,12 @@ import { SkoolProvider } from '@gitroom/nestjs-libraries/integrations/social/sko
 import { WhopProvider } from '@gitroom/nestjs-libraries/integrations/social/whop.provider';
 import { MeweProvider } from '@gitroom/nestjs-libraries/integrations/social/mewe.provider';
 import { TumblrProvider } from '@gitroom/nestjs-libraries/integrations/social/tumblr.provider';
+import { extraNetworks } from '@gitroom/nestjs-libraries/integrations/extra.networks';
 
 // AlchemyAI: commented networks are disabled to reduce Temporal worker overhead.
-// Each provider spawns a Temporal worker (~2.86MB webpack bundle + heap).
-// Uncomment as needed to re-enable.
+// Each provider without a hyphen in its identifier starts an activity worker
+// (see temporal.module.ts; only `main` carries the workflow bundle now).
+// Turn one on with EXTRA_NETWORKS (extra.networks.ts) instead of uncommenting.
 export const socialIntegrationList: Array<SocialAbstract & SocialProvider> = [
   new XProvider(),
   new LinkedinProvider(),
@@ -79,6 +81,7 @@ export const socialIntegrationList: Array<SocialAbstract & SocialProvider> = [
   // new MeweProvider(),
   // new TumblrProvider(), // AlchemyAI: nuevo en upstream, desactivado
   // new MastodonCustomProvider(),
+  ...extraNetworks(),
 ];
 
 @Injectable()
