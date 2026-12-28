@@ -82,9 +82,11 @@ export class PlatformContentService {
           id
         );
         await this.runAutopost(org, saved.id, saved.active).catch(async (err) => {
-          // or trying again would make another one
+          // or trying again would make another one. Temporal may have started
+          // it without saying so
           if (!id) {
             await this._autopostRepository.deleteAutopost(org, saved.id);
+            await this.runAutopost(org, saved.id, false);
           }
           throw err;
         });
