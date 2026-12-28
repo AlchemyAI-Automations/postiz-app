@@ -1,6 +1,11 @@
 // The platform API (alchemyai/PLATFORM_API.md) as Creatia uses it: over http,
 // against the real backend. Only the networks are fake.
+jest.mock('@gitroom/nestjs-libraries/upload/upload.factory', () => ({
+  UploadFactory: { createStorage: () => ({}) },
+}));
+
 import { Redis } from 'ioredis';
+import { IntegrationRepository } from '@gitroom/nestjs-libraries/database/prisma/integrations/integration.repository';
 import {
   API,
   authorize,
@@ -13,14 +18,18 @@ import {
   getPost,
   inSeconds,
   LIVE_KEY,
+  makePost,
   networks,
   newOrganization,
   prisma,
   setUp,
+  settingsOf,
   STATE,
   stateOf,
+  sleep,
   tearDown,
   until,
+  whileTemporalHangs,
 } from './support';
 import { secrets } from './fake.networks';
 
@@ -29,6 +38,13 @@ let two: string;
 let blogOne: string;
 let blogTwo: string;
 const redis = new Redis(`${process.env.REDIS_URL}/3`);
+
+const feed = {
+  title: 'Feed', url: 'https://feeds.fake.test/feed.xml', onSlot: false, syncLast: false, active: false,
+  addPicture: false, generateContent: false, content: 'New:', integrations: [] as unknown[],
+};
+const rss = (link: string) =>
+  `<rss version="2.0"><channel><title>f</title><item><title>t</title><link>${link}</link><pubDate>Mon, 01 Jan 2026 00:00:00 GMT</pubDate></item></channel></rss>`;
 
 beforeAll(async () => {
   await setUp();
@@ -245,9 +261,42 @@ describe('connecting', () => {
     await call('POST', `${API}/integrations/${page}/disable`, { org: one });
     const { integrationId } = await comeBack((await authorize(one)).body.url);
     await confirm(one, integrationId);
+    // it takes no posts until it has its page, and the ones that it has are kept
+    const body = makePost(integrationId, 'Too early', settingsOf.facebook, { type: 'schedule', date: inSeconds(9000) });
+    for (const route of ['/posts/validate', '/posts']) {
+      expect([route, (await call('POST', API + route, { org: one, body })).status]).toEqual([route, 400]);
+    }
+    const draft = await prisma.post.create({
+      data: { organizationId: one, integrationId, state: 'DRAFT', content: 'x', group: 'early', publishDate: new Date() },
+    });
     expect((await choose(integrationId, 'page-1')).body).toMatchObject({ id: page, disabled: true });
     expect((await call('GET', `${API}/integrations/${integrationId}`, { org: one })).status).toBe(404);
+    expect(await prisma.post.findUnique({ where: { id: draft.id } })).toMatchObject({ integrationId: page, deletedAt: null });
+    await prisma.post.delete({ where: { id: draft.id } });
     await call('POST', `${API}/integrations/${page}/enable`, { org: one });
+  });
+
+  it('a channel that is turned off before it has its page stays off', async () => {
+    const { integrationId } = await comeBack((await authorize(one)).body.url);
+    await confirm(one, integrationId);
+    await call('POST', `${API}/integrations/${integrationId}/disable`, { org: one });
+    expect((await choose(integrationId, 'page-2')).body).toMatchObject({ id: integrationId, internalId: 'page-2', disabled: true });
+    await call('DELETE', `${API}/integrations/${integrationId}`, { org: one });
+  });
+
+  it('a profile that the network does not give changes nothing', async () => {
+    const { integrationId } = await comeBack((await authorize(one, { integration: 'instagram' })).body.url, undefined, 'instagram');
+    await confirm(one, integrationId);
+    const release = networks.on(({ path, query }) =>
+      path.endsWith('/ig-of-page-1') && query.get('fields')?.startsWith('username')
+        ? { status: 400, body: { error: { message: 'Please retry your request later', code: 2 } } }
+        : undefined
+    );
+    expect(await choose(integrationId, 'ig-of-page-1')).toMatchObject({ status: 400, body: { code: 'network_error' } });
+    expect(await channel(integrationId)).toMatchObject({ inBetweenSteps: true, internalId: expect.stringMatching(/^pending:/) });
+    release();
+    expect((await choose(integrationId, 'ig-of-page-1')).body).toMatchObject({ internalId: 'ig-of-page-1', inBetweenSteps: false });
+    await call('DELETE', `${API}/integrations/${integrationId}`, { org: one });
   });
 
   it('again only renews the credentials, and of the same account', async () => {
@@ -273,6 +322,21 @@ describe('connecting', () => {
     expect((await call('POST', `${API}/posts`, { org: two, body: blogPost(id, 'Not mine') })).status).toBe(400);
     expect((await call('POST', `${API}/integration-trigger/${id}`, { org: two, body: { methodName: 'x', data: {} } })).status).toBe(404);
     expect((await call('GET', `${API}/analytics/${id}?date=7`, { org: two })).status).not.toBe(200);
+    // nor the renewal of every token, nor an autopost
+    await prisma.integration.updateMany({ where: { id: { in: [id, blogTwo] } }, data: { tokenExpiration: new Date() } });
+    const model = { model: prisma } as any;
+    const repository = new IntegrationRepository(model, model, model, model, model, model, { decryptFields: async (row: any) => row } as any);
+    const renewed = (await repository.needsToBeRefreshed()).map((integration) => integration.id);
+    expect([renewed.includes(blogTwo), renewed.includes(id)]).toEqual([true, false]);
+    networks.on(({ host }) => (host === 'feeds.fake.test' ? { body: rss('https://example.com/unconfirmed') } : undefined));
+    const autopost = { ...feed, active: true };
+    expect((await call('POST', `${API}/autoposts`, { org: two, body: { ...autopost, integrations: [{ id }] } })).status).toBe(404);
+    const everywhere = await call('POST', `${API}/autoposts`, { org: two, body: autopost });
+    const drafts = () => prisma.post.findMany({ where: { organizationId: two, content: { contains: 'example.com/unconfirmed' } } });
+    await until('the draft of the feed', async () => (await drafts()).length);
+    await sleep(2000);
+    expect((await drafts()).map((post) => post.integrationId)).toEqual([blogTwo]);
+    await call('DELETE', `${API}/autoposts/${everywhere.body.id}`, { org: two });
 
     await prisma.platformUnconfirmedChannel.update({ where: { integrationId: id }, data: { createdAt: new Date(Date.now() - 25 * 3600 * 1000) } });
     expect((await confirm(two, id)).body.code).toBe('state_mismatch');
@@ -355,10 +419,6 @@ it('the settings of a channel', async () => {
 });
 
 describe('what an organization keeps', () => {
-  const feed = {
-    title: 'Feed', url: 'https://feeds.fake.test/feed.xml', onSlot: false, syncLast: false, active: false,
-    addPicture: false, generateContent: false, content: 'New:', integrations: [],
-  };
   const hook = { name: 'Hook', url: 'https://hooks.fake.test/hook', integrations: [] };
   const kinds: [string, object, object][] = [
     ['tags', { name: 'Sale', color: '#f00' }, { name: 'Sales', color: '#0f0' }],
@@ -402,9 +462,23 @@ describe('what an organization keeps', () => {
       }
       await call('DELETE', `${API}/${kind}/${saved.id}`, { org: one });
     }
-    const item = '<item><title>t</title><link>https://example.com/1</link><pubDate>Mon, 01 Jan 2026 00:00:00 GMT</pubDate></item>';
-    networks.on(({ host }) => (host === 'feeds.fake.test' ? { body: `<rss version="2.0"><channel><title>f</title>${item}</channel></rss>` } : undefined));
+    networks.on(({ host }) => (host === 'feeds.fake.test' ? { body: rss('https://example.com/1') } : undefined));
     expect((await call('POST', `${API}/autoposts/test-feed`, { org: one, body: { url: feed.url } })).body).toMatchObject({ success: true, url: 'https://example.com/1' });
+  });
+
+  it('an autopost that cannot start says it, and leaves nothing half made', async () => {
+    const { body: saved } = await call('POST', `${API}/autoposts`, { org: one, body: feed });
+    await whileTemporalHangs(async () => {
+      const replies = await Promise.all([
+        call('POST', `${API}/autoposts`, { org: one, body: { ...feed, title: 'Not started', active: true } }),
+        call('PUT', `${API}/autoposts/${saved.id}/active`, { org: one, body: { active: true } }),
+      ]);
+      expect(replies.map(({ status }) => status)).toEqual([503, 503]);
+    });
+    const titles = (await call('GET', `${API}/autoposts`, { org: one })).body.autoposts.map((autopost: any) => autopost.title);
+    expect(titles).toEqual(['Feed']);
+    expect((await call('PUT', `${API}/autoposts/${saved.id}`, { org: one, body: { ...feed, active: true } })).body.active).toBe(true);
+    await call('DELETE', `${API}/autoposts/${saved.id}`, { org: one });
   });
 
   it('the short link preference', async () => {

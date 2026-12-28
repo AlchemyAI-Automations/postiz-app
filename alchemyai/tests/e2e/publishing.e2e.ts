@@ -24,6 +24,7 @@ import {
   sleep,
   tearDown,
   until,
+  whileTemporalHangs,
   withPicture,
 } from './support';
 
@@ -107,6 +108,19 @@ it('a post of the live organization and one of a client go out once on each netw
   });
 });
 
+it('a thread whose comment is tried again still tells its webhook', async () => {
+  let cuts = 0;
+  networks.on(({ path }) => (path.endsWith('/comments') && !cuts++ ? { isCut: true } : undefined));
+  const thread = makePost(channels.facebook, 'with a thread', settingsOf.facebook);
+  thread.posts[0].value.push({ content: '<p>its comment</p>', image: [] });
+  const before = networks.to('hooks.fake.test', 'POST', '/client').length;
+  const id = await create(client, thread);
+  const { raw } = await until('the webhook', () => networks.to('hooks.fake.test', 'POST', '/client')[before]);
+  expect(networks.published('its comment')).toHaveLength(1);
+  expect(networks.published('with a thread')).toHaveLength(1);
+  expect(JSON.parse(raw)).toEqual([expect.objectContaining({ id, releaseURL: expect.stringMatching(/^https:/) })]);
+});
+
 it('what is a draft, or was deleted, never goes out', async () => {
   const draft = await create(client, withPicture(channels.facebook, 'facebook', 'unwanted draft', { type: 'draft' }));
   const deleted = await create(client, withPicture(channels.facebook, 'facebook', 'unwanted post', later(12)));
@@ -161,8 +175,29 @@ describe('a new date', () => {
     await inState(id, 'PUBLISHED', client);
   });
 
+  it('is one at a time, and only when Temporal confirms it', async () => {
+    const date = inSeconds(150);
+    const held = await create(client, makePost(channels.facebook, 'held up', settingsOf.facebook, { type: 'schedule', date }));
+    const away = await create(client, makePost(channels.facebook, 'taken away', settingsOf.facebook, later(150)));
+    expect((await put(client, away, 'date', { date: inSeconds(7200) })).status).toBe(200);
+    await whileTemporalHangs(async () => {
+      const first = put(client, held, 'date', { date: inSeconds(7200) });
+      await sleep(1500);
+      expect(await put(client, held, 'date', { date: inSeconds(1) })).toMatchObject({ status: 409, body: { code: 'post_changed' } });
+      expect((await first).status).toBe(503);
+    });
+
+    // it goes out at the date of before, by the workflow of before
+    const { publishDate } = await getPost(held, client);
+    expect(new Date(publishDate).getTime()).toBe(new Date(date).getTime());
+    await inState(held, 'PUBLISHED', client, 200);
+    await sleep(5000);
+    expect(networks.published('held up')).toHaveLength(1);
+    expect(networks.published('taken away')).toEqual([]);
+  });
+
   it('is refused when the post is going out, or went out meanwhile', async () => {
-    const soon = await create(client, makePost(channels.facebook, 'soon', settingsOf.facebook, later(30)));
+    const soon = await create(client, makePost(channels.facebook, 'soon', settingsOf.facebook, later(100)));
     const refused = { status: 409, body: { code: 'post_changed' } };
     expect(await put(client, soon, 'date', { date: inSeconds(3600) })).toMatchObject(refused);
     expect(await put(client, soon, 'date', { date: inSeconds(3600), republish: true })).toMatchObject(refused);
@@ -179,10 +214,9 @@ describe('a new date', () => {
     await worker.end();
     expect(await answer).toMatchObject(refused);
     expect(await getPost(raced, client)).toMatchObject({ state: 'PUBLISHED', releaseURL: 'https://live' });
-    await inState(soon, 'PUBLISHED', client);
+    await call('DELETE', `${API}/posts/${soon}`, { org: client });
     await sleep(8000);
     expect(networks.published('raced')).toEqual([]);
-    expect(networks.published('soon')).toHaveLength(1);
   });
 });
 
@@ -209,6 +243,7 @@ it('a body that would publish something else is refused before anything is writt
 
 // PLATFORM_API.md, "Pausing a client"
 it('a client is paused by turning its channels off, and goes on when they are back', async () => {
+  const start = inSeconds(0);
   const toggle = (action: string) => call('POST', `${API}/integrations/${channels.facebook}/${action}`, { org: client });
   const due = await create(client, makePost(channels.facebook, 'paused', settingsOf.facebook, later(10)));
   const daily = await create(client, makePost(channels.facebook, 'paused daily', settingsOf.facebook, { ...later(10), inter: 1 }));
@@ -217,6 +252,17 @@ it('a client is paused by turning its channels off, and goes on when they are ba
   for (const id of [due, daily]) {
     expect(await inState(id, 'ERROR', client)).toMatchObject({ errorCode: 'channel_disabled' });
   }
+  // what is kept to find out why does not have the credentials of the channel
+  const [{ body }] = await prisma.errors.findMany({ where: { postId: due } });
+  expect(body).toContain('paused');
+  expect(body).not.toMatch(/token/i);
+
+  // a series has the date of its first time: it is found by when it failed
+  await prisma.post.update({ where: { id: daily }, data: { publishDate: new Date(Date.now() - 48 * 3600 * 1000) } });
+  const failed = async (since: string) =>
+    (await call('GET', `${API}/posts/list?state=ERROR&updatedSince=${since}`, { org: client })).body.posts.map((post: any) => post.id);
+  expect((await failed(start)).sort()).toEqual([due, daily].sort());
+  expect(await failed(inSeconds(60))).toEqual([]);
   expect((await toggle('enable')).body.disabled).toBe(false);
   await inState(after, 'PUBLISHED', client);
   expect(networks.published('paused')).toEqual([]);

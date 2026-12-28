@@ -107,6 +107,7 @@ run() { # name: the tests stop them and start them again (support.ts)
 
 serve_all() {
   env -u DATABASE_URL temporal server start-dev --headless --log-level error > /tmp/temporal.log 2>&1 &
+  echo $! > /tmp/temporal.pid # support.ts holds it up
   for _ in $(seq 1 60); do temporal operator cluster health > /dev/null 2>&1 && break; sleep 1; done
   instance platform "$PWD" platform 3 3000; run platform
   # What one version scheduled, for the other one: the day of the deploy, and the day of a rollback.

@@ -24,6 +24,8 @@ type Answer = {
   status?: number;
   body?: unknown;
   headers?: Record<string, string>;
+  // the connection ends without an answer
+  isCut?: boolean;
 };
 type Rule = (
   request: FakeRequest
@@ -173,6 +175,10 @@ export class FakeNetworks {
       if (answer) {
         break;
       }
+    }
+    if (answer?.isCut) {
+      res.destroy();
+      return;
     }
     const { status = 200, body, headers = {} } = answer || this.usual(request);
     const isBinary = Buffer.isBuffer(body);
@@ -333,7 +339,9 @@ export class FakeNetworks {
   }
 
   private metaPublishes(path: string, { query, raw }: FakeRequest): Answer {
-    const [, account, action] = path.split('/');
+    const [, target, action] = path.split('/');
+    // a comment goes to the post, and that one is named after its account
+    const [account] = target.split('_');
     if (this.accounts[query.get('access_token') || ''] !== account) {
       return refused('the token is of another account');
     }
@@ -342,6 +350,10 @@ export class FakeNetworks {
       return body.url && body.published === false
         ? { body: { id: this.give(`${account}_`, account, body.url) } }
         : refused('no picture');
+    }
+    if (action === 'comments') {
+      const id = `${target}_${this.publish('facebook comment', account, body.message, [])}`;
+      return { body: { id, permalink_url: `https://www.facebook.com/${id}` } };
     }
     if (action === 'media') {
       const url = query.get('image_url');

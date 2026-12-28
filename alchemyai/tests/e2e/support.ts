@@ -108,11 +108,15 @@ export const create = async (org: string, body: object): Promise<string> => {
 export const getPost = async (id: string, org: string) =>
   (await call('GET', `${API}/posts/${id}`, { org })).body;
 
-export const inState = (id: string, state: string, org: string) =>
-  until(`post ${id} in ${state}`, async () => {
-    const post = await getPost(id, org);
-    return post.state === state && post;
-  });
+export const inState = (id: string, state: string, org: string, seconds?: number) =>
+  until(
+    `post ${id} in ${state}`,
+    async () => {
+      const post = await getPost(id, org);
+      return post.state === state && post;
+    },
+    seconds
+  );
 
 // The channels of alchemyai/verify/live.seed.sql on the four networks that
 // publish today, and what they need to publish a picture
@@ -240,6 +244,18 @@ export async function start(name: string, part: Part, port: number) {
       .then(({ ok }) => ok)
       .catch(() => false)
   );
+}
+
+// Temporal is there and does not answer. What was asked meanwhile it answers
+// later, to somebody who is not waiting anymore
+export async function whileTemporalHangs(run: () => Promise<void>) {
+  const pid = Number(readFileSync('/tmp/temporal.pid', 'utf8'));
+  process.kill(pid, 'SIGSTOP');
+  try {
+    await run();
+  } finally {
+    process.kill(pid, 'SIGCONT');
+  }
 }
 
 export const setUp = async () => {
