@@ -9,6 +9,8 @@ What Creatia uses to run Postiz without its panel. It lives under `/public/v1`, 
 - [Connecting a channel](#connecting-a-channel)
 - [Channels](#channels)
 - [Posts](#posts)
+- [How a post goes out](#how-a-post-goes-out)
+- [Organizations that Creatia did not create](#organizations-that-creatia-did-not-create)
 - [Tags, sets, signatures, autoposts, webhooks and short links](#tags-sets-signatures-autoposts-webhooks-and-short-links)
 - [Events](#events)
 - [Environment variables](#environment-variables)
@@ -22,7 +24,7 @@ What Creatia uses to run Postiz without its panel. It lives under `/public/v1`, 
 
 An organization is the super admin one when it has a user with `isSuperAdmin` and no other member with the role `ADMIN` or `SUPERADMIN`. Its key can act as any client: keep it on the server.
 
-**Errors.** `{ "msg": "...", "code": "..." }`. `code` is only there when the caller can do something about it. A body that is not valid also has `errors`, with one text per problem.
+**Errors.** `{ "msg": "...", "code": "..." }`. `code` is only there when the caller can do something about it. A body with more than one problem also has `errors`, with one text per problem.
 
 | Status | Meaning |
 |---|---|
@@ -50,7 +52,7 @@ Every route of the panel controllers. "Before" means that the public API of upst
 | `GET /integrations/list` | `GET /integrations`, `GET /integrations/:id` | Before, now with `refreshNeeded`, `inBetweenSteps` and `tokenExpiration`. The detail is added |
 | `GET /integrations/social/:integration` | `POST /integrations/authorize` | Added. `GET /social/:integration` was there, without a way back: an organization of Creatia gets 400 `use_authorize` |
 | `POST /integrations/social-connect/:integration` | `POST /integrations/connect-fields` | Added for the networks with fields. For OAuth it stays the callback of the platforms |
-| `POST /integrations/provider/:id/connect` | `POST /integrations/:id/options` | Added |
+| `POST /integrations/provider/:id/connect` | `POST /integrations/:id/options` | Added. `POST /integrations/:id/confirm` goes before it, and the panel has nothing like it |
 | `POST /integrations/public/provider/:id/connect` | `POST /integrations/:id/options` | Added |
 | `GET`, `POST /integrations/public/connect/:token` | `POST /integrations/connect` | Before. A Postiz page, only for our own organizations: a client gets 400 `use_authorize` |
 | `POST /integrations/extension-refresh` | Not exposed | Needs the browser extension |
@@ -81,7 +83,7 @@ Every route of the panel controllers. "Before" means that the public API of upst
 | `GET /posts/list` | `GET /posts/list`, `GET /posts/changes` | Added, with failures and more filters, and what changed since the last time |
 | `GET /posts/:id`, `GET /posts/group/:group` | `GET /posts/:id`, `GET /posts/list?group=` | Added |
 | `POST /posts` | `POST /posts` | Before. It also edits: send the `group` and the `id` of each `value` |
-| `POST /posts/valid` | `POST /posts/validate` | The body of `POST /posts`, the same | `{ "valid": false, "posts": [{ id, identifier, name, valid, settingsError, errors, emptyContent, tooLong, maximumCharacters }] }`. Creates nothing. It runs the code of `POST /posts`, so what is valid here is accepted there, and what `POST /posts` refuses before validating (a channel that is not of the organization, a file from outside) gets the same error |
+| `POST /posts/valid` | `POST /posts/validate` | The body of `POST /posts`, the same | `{ "valid": false, "posts": [{ id, identifier, name, valid, settingsError, errors, emptyContent, tooLong, maximumCharacters }] }`. Creates nothing. It runs the checks of `POST /posts`, so what is valid here is accepted there, and what `POST /posts` refuses before looking at the content (a channel, a post or a media of somebody else, a file from outside, a list that is not one) gets the same error. The body has to be whole: `type`, `date`, `shortLink`, `tags`, and `posts` with `integration`, `value` and `settings` |
 | `DELETE /posts/:group` | `DELETE /posts/group/:group`, `DELETE /posts/:id` | Before |
 | `PUT /posts/:id/date` | `PUT /posts/:id/date` | Added |
 | `GET /posts/:id/statistics` | `GET /posts/:id/statistics` | Added |
@@ -159,16 +161,16 @@ The organization has **no users and no API key**. Nothing that connects or publi
 
 ### What a pause does
 
-- **Nothing goes out.** It is checked before every request that can change something on a network, not only when the post starts: X, LinkedIn, Instagram and the stories of Facebook prepare a post and publish it seconds or minutes later, and a thread takes as long as its delays. A post that the pause catches ends in `ERROR` with `errorCode: "organization_paused"`, and Creatia gets the event. If the first post of a thread was already out, it keeps its `releaseURL`.
-- **Nothing goes out late.** What expired during the pause ends in that same `ERROR`, at the latest when it is resumed, also if the workers were down the whole time. To send one of those posts, `PUT /posts/:id/date` with `republish: true`.
-- **A post that repeats** loses the dates of the pause and stops there: it is in `ERROR` like the others, and a new date starts it again.
+- **Nothing goes out.** It is asked when a post starts, before each request that can change something on a network, and before each comment and plug: X, LinkedIn, Instagram and the stories of Facebook prepare a post and publish it seconds or minutes later, and a thread takes as long as its delays. A post that the pause catches ends in `ERROR` with `errorCode: "organization_paused"`, and Creatia gets the event. If the first post of a thread was already out, it keeps its `releaseURL`.
+- **Nothing goes out late.** Every pause is kept with its beginning and its end, and what matters is whether the date of the post was inside one. It ends in that same `ERROR` when its date comes or, if the service was down, when it comes back, however many pauses there were meanwhile. To send one of those posts, `PUT /posts/:id/date` with `republish: true`.
+- **A post that repeats** loses the dates of the pause and goes on with the next one.
 - **Connecting is refused** with 409 `organization_paused`, also through a link that was given before the pause, and also choosing a page.
-- The autoposts stop, and start again on resume. The plugs (automatic reposts and comments) that had their turn in the pause are not made up for.
+- The autoposts stop, and start again on resume. One that was reading its feed when the pause came can still leave a draft, never a publication. The plugs (automatic reposts and comments) that had their turn in the pause are not made up for.
 - Everything else works: posts can be prepared, and those scheduled for after the pause go out normally.
 
 A request that is already on its way to the network when the pause arrives cannot be taken back.
 
-It is a check in the activities and not a change in the workflows, which are frozen once they are on `main`. It does not use "disable channel" because resuming would then turn on the channels that the client had off.
+It is not a change in the workflows of everybody, which are frozen once they are on `main`. It does not use "disable channel" because resuming would then turn on the channels that the client had off.
 
 ## Networks
 
@@ -210,7 +212,7 @@ Accepted: `threads`, `pinterest`, `dribbble`, `slack`, `kick`, `twitch`, `mastod
 
 ### Networks that are not offered
 
-`GET /networks` always lists these three with `available: false` and a `reason`. `EXTRA_NETWORKS` ignores them, and no route connects them, not even if the instance turns them on for our own use.
+`GET /networks` always lists these three with `available: false` and a `reason`, `EXTRA_NETWORKS` ignores them, and no route of this document connects them. Telegram is still in the list of the panel, for our own organizations.
 
 | | Why |
 |---|---|
@@ -243,16 +245,14 @@ Send the browser to `url`. The platform returns it to Postiz, which shows a load
 
 | Parameter | |
 |---|---|
-| `status` | `connected`, `select` (a page or account has to be chosen) or `error` |
-| `state` | The one that Creatia sent. Compare it with the one of the session before trusting the rest, see below |
+| `status` | `connected`, `select` (a page or account has to be chosen), `error`, or `processing` (the address was loaded twice and the first time still goes on: look at `GET /integrations` in a moment) |
+| `state` | The one that Creatia sent |
 | `integration` | The network |
 | `integrationId` | The channel, when `status` is not `error` |
 | `error` | The code of the error |
 | `message` | What the platform or Postiz said, when it is meant for a person |
 
-The query can be changed by whoever has the browser. After checking `state`, read `GET /integrations/:id` with the `X-Postiz-Org` of the session: an id of another client is a 404.
-
-**When `state` is not the one of the open session, delete the channel** (`DELETE /integrations/:id`, with the organization that asked for that `state`). `url` works in any browser, so somebody can send their own link to another person, who then connects their account to a client that is not theirs. Postiz cannot see it, because the person only signs in on Creatia. So keep each `state` with its session and its organization, use it once, and do not show the channel until it matches.
+**Then confirm it, from the server:** `POST /integrations/:id/confirm` with the `state` of the session that is open, before anything else. See below.
 
 Any other parameter that `redirectUrl` already had is kept. Loading the callback twice gives the same result, for a day.
 
@@ -262,13 +262,24 @@ Any other parameter that `redirectUrl` already had is kept. Loading the callback
 | `link_expired` | The link was used, or an hour passed |
 | `wrong_account` | Connecting again with another account |
 | `organization_paused` | It was paused meanwhile |
-| `connect_failed` | Anything else, `message` says what |
+| `connect_failed` | Anything else, `message` says what, when it is meant for a person |
 
-Errors of the request itself: 400 `redirect_not_allowed`, `network_not_available`, `network_not_configured`, `wrong_connection_type`; 404 when `refresh` is not a channel of the organization; 409 `organization_paused`; 402 `plan_limit` when the instance has Stripe and the plan of the organization has no room for another channel (never when connecting again).
+Errors of the request itself: 400 `redirect_not_allowed`, `network_not_available`, `network_not_configured`, `wrong_connection_type`; 404 when `refresh` is not a channel of the organization; 409 `organization_paused`; 409 `network_replaced` when `MIGRATE_PROVIDERS` moves that network to another one, which only the panel does: connect the other one as a new channel; 402 `plan_limit` when the instance has Stripe and the plan of the organization has no room for another channel (never when connecting again).
 
-A link is one record in Redis: the organization, the network, the account to connect again and the `state` of Creatia, under a random value of 43 characters. It is never written over, it lasts an hour, and the first callback takes it out before anything else happens, a cancellation included. The callback of another network does not get it. X makes its own value, the token of OAuth 1.
+A link is one record in Redis: the organization, the network, the account to connect again and the `state` of Creatia, under a random value of 43 characters. It is never written over, it lasts an hour, and of several callbacks only the first one gets in, before anything else happens, a cancellation included. The callback of another network does not get it. X makes its own value, the token of OAuth 1.
 
 `redirectUrl` must have one of the exact origins in `CREATIA_REDIRECT_ORIGINS`, without user, password or fragment. Without that variable every address is refused. The route of upstream, `POST /integrations/connect`, follows the same list as soon as there is one.
+
+### `POST /integrations/:id/confirm`
+
+`{ "state": "the one of the session that is open" }`. Answers the channel, like `GET /integrations/:id`.
+
+The link of `authorize` works in any browser, so somebody can send theirs to another person, who then connects their account to a client that is not theirs. Postiz cannot see it, because the person only signs in on Creatia. So **a new channel does nothing until this call**: it is `disabled` with `confirmed: false`, its posts end in `channel_disabled`, and choosing its page or enabling it is a 409 `not_confirmed`. One that nobody confirms in 24 hours is discarded, with its tokens.
+
+- Take `state` from the session of the person, never from the address. When it is not the one of the connection the answer is 409 `state_mismatch`, and there is nothing to clean up.
+- Confirming twice is fine.
+- Connecting again a channel that was already there only renews its credentials: it stays as it was, and needs no confirmation.
+- `connect-fields` needs none either: Creatia makes that call itself.
 
 ### `GET /integrations/:id/options`
 
@@ -285,7 +296,7 @@ After `status=select`: the pages, accounts, locations or channels that the login
 
 `not_granted` means that the page was left out in the permissions of the platform: connect again and include it. The tokens that the platforms put in these lists are never returned nor stored with them.
 
-409 `selection_not_needed` when the channel is already finished, 409 `channel_reconnect_needed` when the login does not work anymore.
+409 `not_confirmed` before `confirm`, 409 `selection_not_needed` when the channel is already finished, 409 `channel_reconnect_needed` when the login does not work anymore.
 
 ### `POST /integrations/:id/options`
 
@@ -306,7 +317,7 @@ After `status=select`: the pages, accounts, locations or channels that the login
 }
 ```
 
-Answers the channel. `timezone` is the offset in minutes, for the default posting times of a new channel. 400 with `field` when a value does not match its `validation`, 400 `https_required` for an `http://` address (the password would travel in the clear), 409 `connect_failed` when the network refuses the credentials.
+Answers the channel. `timezone` is the offset in minutes, for the default posting times of a new channel. 400 with `field` when a value does not match its `validation`, 400 `https_required` for an `http://` address (the password would travel in the clear), 409 `connect_failed` when the network refuses the credentials or the address redirects: write the final one, a password never follows a redirect.
 
 ## Channels
 
@@ -334,7 +345,7 @@ The same channel, and what can be changed in it. It is the answer of every route
 {
   "id": "cm…", "name": "My page", "originalName": "Panadería Luz", "identifier": "facebook",
   "internalId": "1029…", "profile": "panaderialuz", "picture": "https://…",
-  "disabled": false, "refreshNeeded": false, "inBetweenSteps": false, "tokenExpiration": null,
+  "disabled": false, "confirmed": true, "refreshNeeded": false, "inBetweenSteps": false, "tokenExpiration": null,
   "customer": null, "time": [{ "time": 920 }], "additionalSettings": [],
   "canChangeNickname": false, "canChangePicture": false, "createdAt": "2026-12-27T20:00:00.000Z"
 }
@@ -414,9 +425,11 @@ A post that repeats is one row, with its first date.
 | `channel_disabled` | Enable the channel |
 | `channel_deleted` | The channel was deleted. Make the post again in another one |
 | `organization_paused` | Resume, then publish the post again |
+| `too_late` | The service was down when its date came, and an hour later it still was. Publish it again if it still makes sense |
+| `not_sent` | It could not be prepared after several attempts, and nothing was sent. Publish it again |
 | `unconfirmed` | The network may have published it. Look at the account before trying again |
 | `post_unavailable`, `already_published` | The post was not there, or not in the queue, when its time came |
-| `unknown` | The detail is in `GET /debug/posts/:id` (super admin) |
+| `unknown` | The network failed without saying why. The detail is in `GET /debug/posts/:id` (super admin) |
 
 With `state: "ERROR"` and a `releaseURL`, the post is live and what failed came after it: a comment of the thread, a thumbnail.
 
@@ -431,18 +444,24 @@ What changed since a checkpoint, for keeping a copy up to date without depending
 { "posts": [{ "id": "cm…", "state": "PUBLISHED", "…": "…", "deleted": false }], "hasMore": false, "cursor": "WyIyMDI2…" }
 ```
 
-The posts are like in `/posts/list`, with `deleted`, oldest change first. While `hasMore` is true, ask again right away. There is always a `cursor`, also when nothing changed. A post that changes in the middle of the reading comes again later, and it does not push another one out. The last five seconds are left out: they come the next time.
+The posts are like in `/posts/list`, with `deleted`, oldest change first. While `hasMore` is true, ask again right away. There is always a `cursor`, also when nothing changed. A post that changes in the middle of the reading comes again later, and it does not push another one out.
+
+The last minute is left out: it comes the next time. That minute is there because a change gets its date before the others can see it. One that took longer than that to be written would be skipped, so once a day read `/posts/list` of the days that matter and compare.
 
 ### Editing a post that is going out
 
-From the moment when a run takes a post until its result, its content and its date cannot change: `POST /posts` over it, `PUT /posts/:id/status` and `PUT /posts/:id/date` answer 409. Read it again and decide with its result. That is what keeps a post from being published twice when somebody moves it just as it leaves.
+From the moment when a publication starts until its result, the content and the date of its post cannot change: `POST /posts` over it (also with `type: "update"`), `PUT /posts/:id/status` and `/date` answer 409 `post_changed`, and `/settings` and `/attachments` a 400 because its date passed. Read it again and decide with its result. Before that moment the change wins, and what was scheduled is gone: the content and the date are written together or not at all.
+
+A post that is already published is only sent again when it is asked for: `"republish": true`, in `PUT /posts/:id/date` or in `POST /posts` with `type` `schedule` or `now`. Without it, 409 `republish_required`.
+
+This is for the organizations that Creatia creates. In the [others](#organizations-that-creatia-did-not-create) these routes do what they always did.
 
 ### The other routes
 
 | | Body | |
 |---|---|---|
 | `GET /posts/:id` | | The post, with `settings` and `thread`: `[{ id, content, delay, image, releaseURL }]`, first the post and then its comments |
-| `PUT /posts/:id/date` | `{ "date": "2027-01-02T15:00:00Z", "republish"?: true }` | The post. 409 `republish_required` when it was already sent (published or failed): with `republish` it is published once more. 409 `post_changed` when it is going out right now, also with `republish`, or when somebody changed it meanwhile. A date in the past counts as now. A draft stays a draft |
+| `PUT /posts/:id/date` | `{ "date": "2027-01-02T15:00:00Z", "republish"?: true }` | The post. 409 `republish_required` when it was already sent (published or failed): with `republish` it is published once more. 409 `post_changed` when it is going out right now, also with `republish`, or when somebody changed it meanwhile. A date in the past means now. A draft stays a draft |
 | `POST /posts/validate` | `{ "posts": [ … ] }`, like in `POST /posts` | `{ "posts": [{ id, identifier, name, valid, settingsError, errors, emptyContent, tooLong, maximumCharacters }] }`. Creates nothing |
 | `GET /posts/:id/statistics` | | `{ "clicks": [ … ] }`, of its short links. Only the links that were made for this organization, which only Dub can tell: with another service it is empty |
 | `GET /posts/:id/release-url` | | `{ "releaseURL": "…", "pending"?, "unavailable"?, "reconnect"? }`. Some networks give the final address minutes later: this asks for it |
@@ -450,6 +469,38 @@ From the moment when a run takes a post until its result, its content and its da
 | `POST /posts/:id/comments` | `{ "content": "…", "displayName": "Ana", "parentId"? }` | The comment. `displayName` is required |
 | `PUT /comments/:id/resolve` | `{ "resolved": true }` | `{ id, resolvedAt }` |
 | `GET /find-slot` | | `{ "date": "2026-12-28T16:00:00" }`, the next free time of any channel |
+
+## How a post goes out
+
+For the organizations that Creatia creates. Every date of a post is one **publication**: another date, or the next time of a post that repeats, is another one.
+
+1. A minute before its date, a cycle of the orchestrator starts it. The cycle looks at the database every two seconds, so a change of date is only a change of rows, and what it could not do while it was down is still there when it comes back.
+2. If it comes back late, it sends what is **up to one hour late** (`MAX_LATE_MS` in `platform.publications.repository.ts`). What is later than that does not go out: it ends in `ERROR` with `errorCode: "too_late"`, and Creatia decides.
+3. One run takes the publication, before preparing anything, and only that one can send it.
+4. Before sending, it is written down that it is about to. If a run dies or the database fails **before** that, it is repeated by itself, up to five times, and then it is `not_sent`. If it dies **after**, nobody knows whether the network got it, so it is never repeated: the provider is asked when it can tell, and otherwise it is `unconfirmed`.
+5. The result, the post and its event are written together, as many times as it takes.
+
+If Temporal loses a run, the row stays: every minute the ones that have been quiet for ten are compared with Temporal, whatever their date, and settled with the same rules.
+
+A network that answers an error 500 or "too many requests" is asked again up to three times inside of the same attempt, like for everybody. If it had published it with that error, it would be twice.
+
+## Organizations that Creatia did not create
+
+The ones that were made in the panel, like the one that Creatia uses today with `X-Postiz-Org`. Their posts go out **exactly with the code of upstream**: nothing of the section above applies to them, and neither do pauses nor events.
+
+So for these clients Creatia has to keep asking, as it does today:
+
+| | |
+|---|---|
+| `GET /posts/list?state=PUBLISHED,ERROR&startDate=…&endDate=…` | The result of every post, with `error` and `errorCode` |
+| `GET /posts/:id` | One post |
+| `GET /posts/changes?cursor=…` | Only what changed. It works for any organization |
+| `GET /posts?startDate=…&endDate=…` | The one of upstream, without the reason of a failure |
+| `GET /integrations` | `refreshNeeded` says which channels have to be connected again |
+
+`PUT /posts/:id/status` only changes a post between draft and scheduled: there is no `GET` for it, the state is in the routes above. A post in `QUEUE` whose date passed more than a few minutes ago is either going out or was missed. Upstream looks for the missed ones every hour, and sends them late, up to two days.
+
+Everything else of this document works for them too: networks, connecting (a new channel also has to be confirmed), channels, tags, webhooks. `/organizations` does not list them.
 
 ## Tags, sets, signatures, autoposts, webhooks and short links
 
@@ -483,7 +534,7 @@ Errors: 404 when the id, or one of the `integrations`, is not of the organizatio
 
 ## Events
 
-The webhooks of Postiz only cover published posts. They have no signature, do not retry, and say nothing about failures or disconnections. So there is one more, for the platform, with `CREATIA_EVENTS_URL` and `CREATIA_EVENTS_SECRET`.
+The webhooks of Postiz only cover published posts. They have no signature, do not retry, and say nothing about failures or disconnections. So there is one more, for the platform, with `CREATIA_EVENTS_URL` and `CREATIA_EVENTS_SECRET`. **Only for the organizations that Creatia created**: for the [others](#organizations-that-creatia-did-not-create), keep asking.
 
 ```
 POST <CREATIA_EVENTS_URL>
@@ -529,15 +580,13 @@ const isValid =
   timingSafeEqual(Buffer.from(signature), Buffer.from(expected));
 ```
 
-**Delivery.** The event is written in the database in the same transaction as the change that it tells about, so there is none without the other, whatever crashes in between. The orchestrator looks for pending ones every two seconds and sends them. Any 2xx is a delivery. Anything else, a redirect or 15 seconds without an answer is repeated: after 10 seconds, then doubling up to once per hour, for 14 days. Each attempt has a new timestamp and signature, and the same `id` and body.
+**Delivery.** The event of a post is written in the database in the same transaction as its result, so there is none without the other, whatever crashes in between. The one of a channel comes from the state of the channel, that is looked at every ten seconds. The orchestrator looks for pending ones every two seconds and sends them. Any 2xx is a delivery. Anything else, a redirect or 15 seconds without an answer is repeated: after 10 seconds, then doubling up to once per hour, for 14 days. Each attempt has a new timestamp and signature, and the same `id` and body.
 
-- It can arrive more than once: ignore an `id` that was already handled.
+- It can arrive more than once: ignore an `id` that was already handled. The same result never has two.
 - `version` grows with every event of the instance. Keep the highest one of each `postId` (or `integrationId`, for a channel) and ignore a lower one: it is an older state that arrived late.
 - Only the last state matters. An event that is waiting is not sent anymore when there is a newer one of the same post or channel, or when it stopped being true: the channel was connected again, or the post has a new date.
-- A failure waits 30 seconds, because the workflow repeats some errors on its own. If the repetition takes longer, a `post.failed` can still be followed by a `post.published`.
+- A `post.failed` is final: nothing publishes that post again without being asked.
 - To check that nothing is missing, or after more than 14 days without answering, use `GET /posts/changes`.
-
-Every organization of the instance sends events. The ones that Creatia did not create have `externalId: null`.
 
 `error` goes through `redactSecrets`, and anything that looks like a credential is removed: Meta, for instance, repeats the token inside its error. The one of a channel is always the same text. The stored failure, with requests and responses, is never sent.
 
@@ -557,15 +606,17 @@ Every organization of the instance sends events. The ones that Creatia did not c
 |---|---|
 | `apps/backend/src/public-api/routes/v1/platform.*.controller.ts` | The routes |
 | `apps/backend/src/public-api/platform/` | What needs the panel controllers, the errors, and the callback of the platforms |
-| `libraries/nestjs-libraries/src/platform/` | Organizations, state of the posts, events, networks, and the last check before publishing (`platform.publishing.service.ts`, `platform.gate.ts`) |
+| `libraries/nestjs-libraries/src/platform/` | Organizations, how their posts go out, state of the posts, events, networks, connecting |
 | `libraries/nestjs-libraries/src/dtos/platform/` | The bodies |
-| `apps/orchestrator/src/platform.events.dispatcher.ts` | Sends the events that are waiting in `PlatformEvent` |
+| `apps/orchestrator/src/workflows/platform.post.workflow.v1.ts`, `activities/platform.post.activity.ts` | One publication |
+| `apps/orchestrator/src/platform.cycle.ts` | What happens on its own: starts the publications, settles the abandoned ones, sends the events, discards the channels that nobody confirmed |
 
 - Upstream keeps part of its logic inside two panel controllers (`IntegrationsController`, `NoAuthIntegrationsController`). They are also providers of `PublicApiModule`, so this API runs that same code instead of a copy. The ownership of the id is always checked before.
 - The callback is wrapped by `PlatformConnectInterceptor`. A connection that Creatia did not start keeps its own flow.
-- **One publication per schedule.** A run claims its post with one conditional update (`Post.publishRunId`) before calling the network, and a new date does the opposite with another one (`Post.scheduleVersion`). The database lets only one of them win. A run that lost ends without touching the post. If a run disappears after claiming and nobody knows what it sent, three hours later the post is `unconfirmed` instead of going out again.
-- **The check cannot stop the publications of an organization that Creatia did not create.** Whether it did comes with the post, without another query, and if the check gets no answer in ten seconds it publishes, as before. A client of Creatia waits for the answer.
-- `SocialAbstract.fetch` asks before every request that is not a `GET`. A network that uses its own HTTP client (X, YouTube, Bluesky) is asked before each call to its provider.
+- **What publishes the posts of everybody is the code of upstream.** Which organizations are of Creatia is known by a row that they have since they exist. For those, `PostsService` writes a publication instead of starting the workflow of upstream, `platform.cycle.ts` starts `platformPostWorkflowV1`, and `platform.post.activity.ts` runs the activities of upstream with the calls to the providers wrapped.
+- `platform.publications.service.ts` has the rules, and `platform.publications.repository.ts` the rows: each change of phase is one conditional update, and the database lets one run through.
+- `SocialAbstract.fetch` asks before every request that is not a `GET`. A network that uses its own HTTP client (X, YouTube, Bluesky) is asked before each call to its provider, and X also before each automatic repost or comment.
+- `platformPostWorkflowV1` is frozen like the others once it is on `main`: a change of its steps means a `V2`. The rules are not in it.
 - A new route with an id has to be added to the list in `alchemyai/tests/e2e/isolation.e2e.ts`, or that test fails.
 
-`offload fork` runs everything: types, builds, the schema over a database of `origin/main` with rows, the tests of the fork, an instance like the live one next to one of `origin/main`, and this API end to end with fake networks.
+`offload fork` runs everything: types, builds, the schema over a database of `origin/main` with rows, the tests of the fork, an instance like the live one next to one of `origin/main`, and this API end to end with fake networks, and the change of version in both directions with posts half done.
