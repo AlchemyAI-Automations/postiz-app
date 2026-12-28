@@ -46,10 +46,6 @@ export class ListPlatformPostsDto {
   endDate?: string;
 
   @IsOptional()
-  @IsDateString()
-  updatedAfter?: string;
-
-  @IsOptional()
   @Transform(list)
   @IsArray()
   @IsIn(states, { each: true })
@@ -70,6 +66,23 @@ export class ListPlatformPostsDto {
   batch?: string;
 }
 
+export class ListPlatformPostChangesDto {
+  @IsOptional()
+  @IsDateString()
+  since?: string;
+
+  @IsOptional()
+  @IsString()
+  cursor?: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(100)
+  limit?: number;
+}
+
 export class ChangePlatformPostDateDto {
   @IsDefined()
   @IsDateString()
@@ -78,9 +91,4 @@ export class ChangePlatformPostDateDto {
   @IsOptional()
   @IsBoolean()
   republish?: boolean;
-}
-
-export class ValidatePostsDto {
-  @IsArray()
-  posts: any[];
 }

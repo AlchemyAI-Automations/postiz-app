@@ -1,10 +1,28 @@
-import { HttpException, Injectable } from '@nestjs/common';
+import { ConflictException, HttpException, Injectable } from '@nestjs/common';
 import { PostsService } from '@gitroom/nestjs-libraries/database/prisma/posts/posts.service';
 import { PlatformPostsRepository } from '@gitroom/nestjs-libraries/platform/platform.posts.repository';
 import {
   ChangePlatformPostDateDto,
+  ListPlatformPostChangesDto,
   ListPlatformPostsDto,
 } from '@gitroom/nestjs-libraries/dtos/platform/platform.posts.dto';
+
+const toCursor = ({ updatedAt, id }: { updatedAt: Date; id: string }) =>
+  Buffer.from(JSON.stringify([updatedAt.toISOString(), id])).toString(
+    'base64url'
+  );
+
+const fromCursor = (cursor: string) => {
+  try {
+    const [updatedAt, id] = JSON.parse(
+      Buffer.from(cursor, 'base64url').toString()
+    );
+    if (typeof id === 'string' && !isNaN(Date.parse(updatedAt))) {
+      return { updatedAt: new Date(updatedAt), id };
+    }
+  } catch (err) {}
+  throw new HttpException({ msg: 'The cursor is not valid' }, 400);
+};
 
 @Injectable()
 export class PlatformPostsService {
@@ -15,6 +33,26 @@ export class PlatformPostsService {
 
   list(orgId: string, query: ListPlatformPostsDto) {
     return this._repository.list(orgId, query);
+  }
+
+  // Always gives a cursor, also at the end: it is the checkpoint to keep
+  async changes(
+    orgId: string,
+    { cursor, since, limit = 50 }: ListPlatformPostChangesDto
+  ) {
+    if (!cursor && !since) {
+      throw new HttpException({ msg: 'cursor or since is required' }, 400);
+    }
+
+    const after = cursor
+      ? fromCursor(cursor)
+      : { updatedAt: new Date(since!), id: '' };
+    const { posts, last, hasMore } = await this._repository.changes(
+      orgId,
+      after,
+      limit
+    );
+    return { posts, hasMore, cursor: toCursor(last || after) };
   }
 
   async load(orgId: string, id: string) {
@@ -69,7 +107,19 @@ export class PlatformPostsService {
       );
     }
 
-    await this._postsService.changeDate(orgId, id, date, 'schedule');
+    // Never in the past: it would look like one that expired during a pause
+    const publishDate = new Date(Math.max(Date.parse(date), Date.now()));
+    await this._postsService
+      .changeDate(orgId, id, publishDate.toISOString(), 'schedule', {
+        state: post.state,
+        publishDate: post.publishDate,
+      })
+      .catch((err) => {
+        // it is not the post that was just read anymore, or it is going out
+        throw err instanceof ConflictException
+          ? new HttpException({ msg: err.message, code: 'post_changed' }, 409)
+          : err;
+      });
     return this.load(orgId, id);
   }
 }

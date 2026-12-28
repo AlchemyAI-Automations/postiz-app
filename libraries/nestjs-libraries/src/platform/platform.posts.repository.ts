@@ -32,6 +32,8 @@ const platformPostSelect = {
   },
 } satisfies Prisma.PostSelect;
 
+const CHANGES_DELAY_MS = 5000;
+
 type PlatformPostRow = Prisma.PostGetPayload<{
   select: typeof platformPostSelect;
 }>;
@@ -79,9 +81,6 @@ export class PlatformPostsRepository {
             },
           }
         : {}),
-      ...(query.updatedAfter
-        ? { updatedAt: { gt: new Date(query.updatedAfter) } }
-        : {}),
       ...(query.state?.length ? { state: { in: query.state } } : {}),
       ...(query.integration?.length
         ? { integrationId: { in: query.integration } }
@@ -94,10 +93,7 @@ export class PlatformPostsRepository {
       this._post.model.post.findMany({
         where,
         select: platformPostSelect,
-        orderBy: [
-          query.updatedAfter ? { updatedAt: 'asc' } : { publishDate: 'asc' },
-          { id: 'asc' },
-        ],
+        orderBy: [{ publishDate: 'asc' }, { id: 'asc' }],
         skip: page * limit,
         take: limit,
       }),
@@ -110,6 +106,43 @@ export class PlatformPostsRepository {
       page,
       limit,
       hasMore: page * limit + rows.length < total,
+    };
+  }
+
+  // The posts that changed since a checkpoint, oldest change first. The
+  // checkpoint is the last row that was read, not a page: a post that changes
+  // meanwhile moves to the end and comes again, and no other one is skipped.
+  // The window ends some seconds ago, because `updatedAt` is written before its
+  // transaction is visible.
+  async changes(
+    organizationId: string,
+    after: { updatedAt: Date; id: string },
+    limit: number
+  ) {
+    const until = new Date(Date.now() - CHANGES_DELAY_MS);
+    const rows = await this._post.model.post.findMany({
+      where: {
+        organizationId,
+        parentPostId: null,
+        updatedAt: { gte: after.updatedAt, lte: until },
+        OR: [
+          { updatedAt: { gt: after.updatedAt } },
+          { updatedAt: after.updatedAt, id: { gt: after.id } },
+        ],
+      },
+      select: { ...platformPostSelect, deletedAt: true },
+      orderBy: [{ updatedAt: 'asc' }, { id: 'asc' }],
+      take: limit + 1,
+    });
+
+    const page = rows.slice(0, limit);
+    return {
+      posts: page.map(({ deletedAt, ...row }) => ({
+        ...this.describe(row),
+        deleted: !!deletedAt,
+      })),
+      last: page.at(-1),
+      hasMore: rows.length > limit,
     };
   }
 

@@ -18,14 +18,15 @@ import {
   PlatformExceptionFilter,
   PlatformNotFoundFilter,
 } from '@gitroom/backend/public-api/platform/platform.exception.filter';
+import { preparePublicPost } from '@gitroom/backend/public-api/platform/platform.prepare.post';
 import {
   CreatePublicCommentDto,
   ResolveCommentDto,
 } from '@gitroom/nestjs-libraries/dtos/comments/add.comment.dto';
 import {
   ChangePlatformPostDateDto,
+  ListPlatformPostChangesDto,
   ListPlatformPostsDto,
-  ValidatePostsDto,
 } from '@gitroom/nestjs-libraries/dtos/platform/platform.posts.dto';
 
 // AlchemyAI: the state of the posts and what the panel does with one that
@@ -52,15 +53,30 @@ export class PlatformPostsController {
     return this._posts.list(org.id, query);
   }
 
-  // The checks that creating a post runs, without creating it
+  @Get('/posts/changes')
+  changes(
+    @GetOrgFromRequest() org: Organization,
+    @Query() query: ListPlatformPostChangesDto
+  ) {
+    return this._posts.changes(org.id, query);
+  }
+
+  // The body of POST /posts, with the same checks and without creating it
   @Post('/posts/validate')
   @HttpCode(200)
-  async validate(
-    @GetOrgFromRequest() org: Organization,
-    @Body() body: ValidatePostsDto
-  ) {
+  async validate(@GetOrgFromRequest() org: Organization, @Body() rawBody: any) {
+    const { body, validation } = await preparePublicPost(
+      this._postsService,
+      org.id,
+      rawBody
+    );
     return {
-      posts: await this._postsService.validatePosts(org.id, body.posts),
+      valid: validation.every(
+        ({ valid, errors, emptyContent, tooLong }) =>
+          !emptyContent &&
+          (body.type === 'draft' || (valid && errors === true && !tooLong))
+      ),
+      posts: validation,
     };
   }
 
@@ -84,7 +100,7 @@ export class PlatformPostsController {
     @Param('id') id: string
   ) {
     await this._posts.load(org.id, id);
-    return this._postsService.getStatistics(org.id, id);
+    return this._postsService.getStatistics(org.id, id, true);
   }
 
   @Get('/posts/:id/release-url')
