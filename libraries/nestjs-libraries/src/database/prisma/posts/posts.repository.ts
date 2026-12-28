@@ -16,7 +16,7 @@ import weekOfYear from 'dayjs/plugin/weekOfYear';
 import isSameOrAfter from 'dayjs/plugin/isSameOrAfter';
 import utc from 'dayjs/plugin/utc';
 import { v4 as uuidv4 } from 'uuid';
-import { capitalize } from 'lodash';
+import { capitalize, pick } from 'lodash';
 import { CreateTagDto } from '@gitroom/nestjs-libraries/dtos/posts/create.tag.dto';
 import {
   EncryptionService,
@@ -27,6 +27,22 @@ dayjs.extend(isoWeek);
 dayjs.extend(weekOfYear);
 dayjs.extend(isSameOrAfter);
 dayjs.extend(utc);
+
+// AlchemyAI: what is kept of a post that failed
+const errorBodyFields = [
+  'id',
+  'group',
+  'state',
+  'publishDate',
+  'intervalInDays',
+  'integrationId',
+  'content',
+  'image',
+  'settings',
+  'delay',
+  'releaseId',
+  'releaseURL',
+];
 
 @Injectable()
 export class PostsRepository {
@@ -624,7 +640,13 @@ export class PostsRepository {
             organizationId: update.organizationId,
             platform: update.integration.providerIdentifier,
             postId: update.id,
-            body: typeof body === 'string' ? body : JSON.stringify(body),
+            body:
+              typeof body === 'string'
+                ? body
+                : JSON.stringify(
+                    // AlchemyAI: without the channel, that carries its tokens
+                    [body].flat().map((post) => pick(post, errorBodyFields))
+                  ),
           },
         });
       } catch (err) {}
@@ -1259,13 +1281,19 @@ export class PostsRepository {
   }
 
   // AlchemyAI: `own`. The id is the one that the network gave, and a site of a
-  // client can answer with the id of the draft of somebody else
+  // client can answer with the id of the draft of somebody else. A post that
+  // went out is in ERROR while one of its comments fails
   async getPostByForWebhookId(
     postId: string,
     integrationId: string,
     organizationId: string
   ) {
-    const own = { organizationId, integrationId, state: State.PUBLISHED };
+    const own = {
+      organizationId,
+      integrationId,
+      state: { in: [State.PUBLISHED, State.ERROR] },
+      releaseId: { not: null as string | null },
+    };
     const select = {
       id: true,
       content: true,
