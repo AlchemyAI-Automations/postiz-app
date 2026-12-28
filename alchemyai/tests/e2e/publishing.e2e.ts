@@ -1,6 +1,23 @@
 // What goes out goes out once, and not at all when somebody stopped it: each
 // test puts the pause, the deletion, the new date or the crash at the worst
 // moment.
+// Only for the two tests that run a query of the servers in this process.
+const mockActivity = { current: null as object | null };
+jest.mock('@temporalio/activity', () => ({
+  ...jest.requireActual('@temporalio/activity'),
+  Context: {
+    current: () => {
+      if (!mockActivity.current) {
+        throw new Error('Activity context not initialized');
+      }
+      return mockActivity.current;
+    },
+  },
+}));
+jest.mock('@gitroom/nestjs-libraries/upload/upload.factory', () => ({
+  UploadFactory: { createStorage: () => ({}) },
+}));
+
 import {
   API,
   blogPost,
@@ -47,20 +64,43 @@ const reschedule = (id: string, body: object) =>
 
 describe('a new date', () => {
   // the database is slow at the moment when the post is due
-  it('and the publication never both win', async () => {
+  it('that came first is the only one', async () => {
     const id = await create(org, blogPost(blog, 'Raced', { type: 'schedule', date: inSeconds(5) }));
+    const date = inSeconds(26);
     const moved = await holding(LOCK_POST, [id], async (release) => {
       await sleep(1000);
-      const answer = reschedule(id, { date: inSeconds(25) });
+      const answer = reschedule(id, { date });
       // past its first date, with the new one still waiting to be written
       await sleep(8000);
       await release();
       return answer;
     });
     expect(moved.status).toBe(200);
+    await sleep(Date.parse(date) - Date.now());
     await inState(id, 'PUBLISHED', org);
     await sleep(3000);
-    expect(published('blog-one.fake.test', 'Raced')).toHaveLength(1);
+    const isOnTime = published('blog-one.fake.test', 'Raced').map(({ at }) => at >= Date.parse(date));
+    expect(isOnTime).toEqual([true]);
+  });
+
+  // the date is accepted before the post is due, and written after it went out
+  it('that came late does not send it again', async () => {
+    const date = inSeconds(22);
+    const id = await create(org, blogPost(blog, 'Late', { type: 'schedule', date: inSeconds(4) }));
+    await prisma.$executeRawUnsafe(
+      `create function slow_date() returns trigger language plpgsql as $$ begin perform pg_sleep(8); return null; end $$`
+    );
+    await prisma.$executeRawUnsafe(
+      `create trigger slow_date before update of "publishDate" on "Post" for each statement execute function slow_date()`
+    );
+    const moved = await reschedule(id, { date });
+    await prisma.$executeRawUnsafe('drop function slow_date cascade');
+    await sleep(Date.parse(date) - Date.now() + 6000);
+    expect({
+      answer: [moved.status, moved.body.code],
+      publications: published('blog-one.fake.test', 'Late').length,
+      state: (await getPost(id, org)).state,
+    }).toEqual({ answer: [409, 'post_changed'], publications: 1, state: 'PUBLISHED' });
   });
 
   it('is refused while the network is taking the post', async () => {
@@ -170,11 +210,11 @@ describe('a pause', () => {
       await create(client, makePost(await channel('x', 'token:secret'), text, tweet)),
       await create(client, makePost(await channel('linkedin', 'li'), text, {})),
     ];
-    await until('the four are prepared', async () => {
-      const claimed = await prisma.post.count({ where: { id: { in: ids }, publishRunId: { not: null } } });
-      return claimed === 4 && networks.to('graph.facebook.com', 'GET').some(({ query }) => query.get('fields') === 'status_code,status');
-    });
-    await sleep(4000);
+    await until('Facebook and Instagram have the picture', () =>
+      networks.to('graph.facebook.com', 'POST', `/facebook-${client}/photos`).length &&
+      networks.to('graph.facebook.com', 'GET').some(({ query }) => query.get('fields') === 'status_code,status'));
+    // X and LinkedIn wait 20 seconds between preparing and publishing
+    await sleep(6000);
     stop();
     return ids;
   };
@@ -350,6 +390,56 @@ describe('the events', () => {
     expect(new Set(attempts.map(({ raw }) => raw)).size).toBe(1);
   });
 
+  // the update of a post is an activity: when its answer is lost, it runs again
+  it('are one when the same change is written twice', async () => {
+    const { PostsRepository } = require('@gitroom/nestjs-libraries/database/prisma/posts/posts.repository');
+    const model = { model: prisma };
+    const repository = new PostsRepository(model, model, model, model, model, model, {});
+    const { id } = await prisma.post.create({
+      data: {
+        organizationId: org, integrationId: blog, state: 'QUEUE', publishDate: new Date(), content: 'x', group: 'twice',
+      },
+    });
+    const run = (runId: string, activityId: string) => {
+      mockActivity.current = { info: { activityId, workflowExecution: { workflowId: `post_${id}`, runId } } };
+    };
+    process.env.CREATIA_EVENTS_URL = 'on';
+    run('run-1', '7');
+    await repository.updatePost(id, '1', 'https://blog-one.fake.test/1');
+    await repository.updatePost(id, '1', 'https://blog-one.fake.test/1');
+    delete process.env.CREATIA_EVENTS_URL;
+    mockActivity.current = null;
+    expect(await prisma.platformEvent.count({ where: { postId: id } })).toBe(1);
+    await until('the event', () => eventOf('post.published', 'postId', id));
+  });
+
+  it('are written with the change that they tell about, or none is', async () => {
+    const client = await newOrganization('together');
+    const channel = (await connectBlog(client, 'blog-two.fake.test')).body.id;
+    // it expired, and no workflow knows about it
+    const { id } = await prisma.post.create({
+      data: {
+        organizationId: client, integrationId: channel, state: 'QUEUE', publishDate: new Date(), content: 'x', group: 'together',
+      },
+    });
+    await pause(client);
+    await prisma.$executeRawUnsafe(
+      `create function no_events() returns trigger language plpgsql as $$ begin raise exception 'no room for events'; end $$`
+    );
+    await prisma.$executeRawUnsafe(
+      `create trigger no_events before insert on "PlatformEvent" for each row execute function no_events()`
+    );
+    const failed = await resume(client);
+    await prisma.$executeRawUnsafe('drop function no_events cascade');
+    expect(failed.status).toBe(500);
+    expect((await getPost(id, client)).state).toBe('QUEUE');
+    expect((await call('GET', `${API}/organizations/${client}`)).body.paused).toBe(true);
+
+    await resume(client);
+    expect((await getPost(id, client)).state).toBe('ERROR');
+    await until('post.failed', () => eventOf('post.failed', 'postId', id));
+  });
+
   it('do not warn about a channel that is connected again', async () => {
     const client = await newOrganization('reconnected');
     const channel = (await connectBlog(client, 'blog-two.fake.test')).body.id;
@@ -378,13 +468,15 @@ describe('the events', () => {
     // another account does not take the place of the channel
     expect((await connectBlog(client, 'blog-one.fake.test', {}, { refresh: channel })).status).toBe(409);
 
+    const upAt = Date.now();
     isDown = false;
-    const row = await until('the end of the warning', async () => {
-      const current = await prisma.platformEvent.findUniqueOrThrow({ where: { id: warning.body.id } });
-      return (current.supersededAt || current.deliveredAt) && current;
-    });
+    // longer than the wait before the next attempt
+    await sleep(35_000);
     stop();
-    expect(row).toMatchObject({ deliveredAt: null });
+    const late = networks.deliveries.filter(
+      ({ body, at }) => at >= upAt && body.type === 'channel.reconnect_needed' && body.integrationId === channel
+    );
+    expect(late).toEqual([]);
     expect((await until('post.failed', () => eventOf('post.failed', 'postId', id))).body.errorCode).toBe('channel_reconnect_needed');
   });
 });
