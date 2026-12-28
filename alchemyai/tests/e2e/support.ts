@@ -1,16 +1,15 @@
 import { spawn } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { PrismaClient } from '@prisma/client';
-import { Client } from 'pg';
-import { FakeNetworks, FakeRequest, secrets } from './fake.networks';
+import { FakeNetworks, secrets } from './fake.networks';
 
 export const API = '/public/v1';
 export const BACKEND = 'http://127.0.0.1:3000';
 export const REDIRECT = 'https://creatia.fake.test/postiz/callback?from=wizard';
 export const STATE = 'state-that-creatia-made-up';
 export const SUPER_KEY = 'key-of-the-super-admin-organization';
-export const NORMAL_KEY = 'key-of-a-normal-organization';
-export const CLIENT_KEY = 'key-of-a-client-organization';
+// the organization of alchemyai/verify/live.seed.sql, made in the panel
+export const LIVE_KEY = 'live-key';
 
 export const prisma = new PrismaClient();
 export const networks = new FakeNetworks();
@@ -20,33 +19,21 @@ const forbidden = [
   ...Object.values(secrets),
   Buffer.from(`editor:${secrets.blogPassword}`).toString('base64'),
   SUPER_KEY,
-  CLIENT_KEY,
   'fake-facebook-secret',
-  'fake-telegram-token',
   'fake-dub-token',
-  'fake-events-secret',
 ];
-export const assertNoSecrets = (where: string, text: string) => {
-  for (const secret of forbidden) {
-    if (text.includes(secret)) {
-      throw new Error(`${where} shows a secret: ${secret.slice(0, 12)}...`);
-    }
-  }
-};
 
-export type Reply = { status: number; body: any };
 type Options = {
   org?: string;
   key?: string;
   body?: unknown;
   form?: FormData;
 };
-
 export async function call(
   method: string,
   path: string,
   { org, key = SUPER_KEY, body, form }: Options = {}
-): Promise<Reply> {
+): Promise<{ status: number; body: any }> {
   const response = await fetch(`${BACKEND}${path}`, {
     method,
     headers: {
@@ -57,18 +44,21 @@ export async function call(
     body: form || (body ? JSON.stringify(body) : undefined),
   });
   const text = await response.text();
-  assertNoSecrets(`${method} ${path}`, text);
+  for (const secret of forbidden) {
+    if (text.includes(secret)) {
+      throw new Error(`${method} ${path} shows a secret: ${secret.slice(0, 12)}...`);
+    }
+  }
   return { status: response.status, body: text ? JSON.parse(text) : null };
 }
 
-export const sleep = (ms: number) =>
-  new Promise((done) => setTimeout(done, ms));
+export const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
 
 export async function until<T>(
   what: string,
-  check: () => Promise<T | undefined | null | false> | T | undefined | null | false,
-  seconds = 90
-): Promise<T> {
+  check: () => Promise<T> | T,
+  seconds = 120
+): Promise<NonNullable<T>> {
   const end = Date.now() + seconds * 1000;
   while (Date.now() < end) {
     const found = await check();
@@ -118,25 +108,64 @@ export const create = async (org: string, body: object): Promise<string> => {
 export const getPost = async (id: string, org: string) =>
   (await call('GET', `${API}/posts/${id}`, { org })).body;
 
-export const inState = (id: string, state: string, org: string, seconds?: number) =>
-  until(
-    `post ${id} in ${state}`,
-    async () => {
-      const post = await getPost(id, org);
-      return post.state === state && post;
+export const inState = (id: string, state: string, org: string) =>
+  until(`post ${id} in ${state}`, async () => {
+    const post = await getPost(id, org);
+    return post.state === state && post;
+  });
+
+// The channels of alchemyai/verify/live.seed.sql on the four networks that
+// publish today, and what they need to publish a picture
+export const settingsOf = {
+  facebook: { post_type: 'post' },
+  instagram: { post_type: 'post' },
+  linkedin: {},
+  x: { who_can_reply_post: 'everyone' },
+};
+export type Network = keyof typeof settingsOf;
+export const four = Object.keys(settingsOf) as Network[];
+export const accountOn = (network: Network, owner: string) =>
+  `${owner}-${{ facebook: 'page', instagram: 'ig', linkedin: 'li', x: 'x' }[network]}`;
+export const allowToPublish = (owner: string) =>
+  Object.assign(networks.accounts, {
+    [`${owner}-fb-token`]: `${owner}-page`,
+    [`${owner}-ig-token`]: `${owner}-ig`,
+    [`${owner}-li-token`]: `${owner}-li`,
+    [`${owner}-x-token`]: `${owner}-x`,
+  });
+
+export const OWN_PICTURE = 'https://media.fake.test/own.png';
+export const withPicture = (channel: string, network: Network, text: string, over?: object) =>
+  makePost(channel, text, settingsOf[network], over, [{ id: 'picture', path: OWN_PICTURE }]);
+// What has to be public after it, and nothing else
+export const publicationOn = (network: Network, owner: string, text: string) => ({
+  network,
+  account: accountOn(network, owner),
+  text,
+  media: [['facebook', 'instagram'].includes(network) ? OWN_PICTURE : 'image/png'],
+});
+
+// A channel as if it was connected
+export const insertChannel = (
+  organizationId: string,
+  providerIdentifier: string,
+  token: string,
+  over: object = {}
+) =>
+  prisma.integration.create({
+    data: {
+      organizationId,
+      providerIdentifier,
+      token,
+      internalId: `${providerIdentifier}-${organizationId}`,
+      rootInternalId: `root-${organizationId}`,
+      name: providerIdentifier,
+      profile: providerIdentifier,
+      type: 'social',
+      tokenExpiration: new Date(Date.now() + 40 * 24 * 3600 * 1000),
+      ...over,
     },
-    seconds
-  );
-
-export const published = (host: string, title: string) =>
-  networks
-    .to(host, 'POST', '/wp-json/wp/v2/posts')
-    .filter(({ raw }) => JSON.parse(raw).title === title);
-
-export const eventOf = (type: string, field: string, value: string) =>
-  networks.deliveries.find(
-    ({ body }) => body.type === type && body[field] === value
-  );
+  });
 
 export const newOrganization = async (externalId: string): Promise<string> => {
   const reply = await call('POST', `${API}/organizations`, {
@@ -167,33 +196,22 @@ export const connectBlog = (org: string, host: string, over: object = {}, extra:
 export const authorize = (org: string, over: object = {}) =>
   call('POST', `${API}/integrations/authorize`, {
     org,
-    body: {
-      integration: 'facebook',
-      redirectUrl: REDIRECT,
-      state: STATE,
-      ...over,
-    },
+    body: { integration: 'facebook', redirectUrl: REDIRECT, state: STATE, ...over },
   });
 
-export const stateOf = (url: string) => new URL(url).searchParams.get('state')!;
-
-export const callback = (
-  state: string,
-  params: object = { code: 'ok' },
-  network = 'facebook'
-) =>
-  call('POST', `/integrations/social-connect/${network}`, {
-    key: '',
-    body: { state, timezone: '-360', ...params },
-  });
+export const stateOf = (url: string) =>
+  new URL(url).searchParams.get('state') || new URL(url).searchParams.get('oauth_token')!;
 
 // What the callback page does when the platform sends the person back
 export async function comeBack(
   url: string,
-  params?: object,
-  network?: string
+  params: object = { code: 'ok' },
+  network = 'facebook'
 ): Promise<Record<string, string>> {
-  const { status, body } = await callback(stateOf(url), params, network);
+  const { status, body } = await call('POST', `/integrations/social-connect/${network}`, {
+    key: '',
+    body: { state: stateOf(url), timezone: '-360', ...params },
+  });
   if (status !== 201 || !body.platformRedirect) {
     throw new Error(`Not sent back: ${status} ${JSON.stringify(body)}`);
   }
@@ -203,53 +221,6 @@ export async function comeBack(
 // What Creatia does with the answer, after looking at the session of the person
 export const confirm = (org: string, id: string, state = STATE) =>
   call('POST', `${API}/integrations/${id}/confirm`, { org, body: { state } });
-
-// A channel of one of the networks that publish today, as if it was connected
-export const insertChannel = (
-  organizationId: string,
-  providerIdentifier: string,
-  token: string,
-  over: object = {}
-) =>
-  prisma.integration.create({
-    data: {
-      organizationId,
-      providerIdentifier,
-      token,
-      internalId: `${providerIdentifier}-${organizationId}`,
-      rootInternalId: `root-${organizationId}`,
-      name: providerIdentifier,
-      profile: providerIdentifier,
-      type: 'social',
-      tokenExpiration: new Date(Date.now() + 40 * 24 * 3600 * 1000),
-      ...over,
-    },
-  });
-
-// A transaction of our own on the database, to stop the servers in the middle
-export async function holding<T>(
-  lock: string,
-  values: unknown[],
-  run: (release: () => Promise<void>) => Promise<T>
-) {
-  const client = new Client({ connectionString: process.env.DATABASE_URL });
-  await client.connect();
-  let isHeld = true;
-  const release = async () => {
-    if (isHeld) {
-      isHeld = false;
-      await client.query('commit');
-    }
-  };
-  try {
-    await client.query('begin');
-    await client.query(lock, values);
-    return await run(release);
-  } finally {
-    await release();
-    await client.end();
-  }
-}
 
 // The two servers of an instance (alchemyai/verify/env.sh). Whatever they were
 // doing when they stop is lost, like in a crash
@@ -264,56 +235,34 @@ export async function start(name: string, part: Part, port: number) {
   });
   child.unref();
   writeFileSync(`/tmp/${name}-${part}.pid`, String(child.pid));
-  await until(
-    `${name} ${part}`,
-    () =>
-      fetch(`http://127.0.0.1:${port}/${part === 'backend' ? '' : 'health/status'}`)
-        .then(({ ok }) => ok)
-        .catch(() => false),
-    120
+  await until(`${name} ${part}`, () =>
+    fetch(`http://127.0.0.1:${port}/${part === 'backend' ? '' : 'health/status'}`)
+      .then(({ ok }) => ok)
+      .catch(() => false)
   );
-}
-
-export async function withoutWorker(run: () => Promise<void>) {
-  stop('platform', 'orchestrator');
-  try {
-    await run();
-  } finally {
-    await start('platform', 'orchestrator', 3002);
-  }
-}
-
-export async function seedOrganizations() {
-  const owner = (email: string, isSuperAdmin: boolean) => ({
-    create: {
-      role: 'SUPERADMIN' as const,
-      user: {
-        create: {
-          email,
-          providerName: 'LOCAL' as const,
-          timezone: 0,
-          isSuperAdmin,
-        },
-      },
-    },
-  });
-  if (await prisma.organization.count({ where: { id: 'super' } })) {
-    return;
-  }
-  await prisma.organization.create({
-    data: { id: 'super', name: 'AlchemyAI', apiKey: SUPER_KEY, users: owner('super@fake.test', true) },
-  });
-  await prisma.organization.create({
-    data: { id: 'normal', name: 'Made in the panel', apiKey: NORMAL_KEY, users: owner('normal@fake.test', false) },
-  });
 }
 
 export const setUp = async () => {
   await networks.start();
-  await seedOrganizations();
+  if (!(await prisma.organization.count({ where: { id: 'super' } }))) {
+    await prisma.organization.create({
+      data: {
+        id: 'super',
+        name: 'AlchemyAI',
+        apiKey: SUPER_KEY,
+        users: {
+          create: {
+            role: 'SUPERADMIN',
+            user: {
+              create: { email: 'super@fake.test', providerName: 'LOCAL', timezone: 0, isSuperAdmin: true },
+            },
+          },
+        },
+      },
+    });
+  }
 };
 export const tearDown = async () => {
   await networks.stop();
   await prisma.$disconnect();
 };
-export type { FakeRequest };

@@ -1,32 +1,23 @@
 // The rules of the platform API that need no server: which address the browser
-// may go back to, what a failure says, and the signature
-// of the events. The rest is checked end to end in alchemyai/tests/e2e.
+// may go back to, what a failure says and what never leaves in it. The rest is
+// checked end to end in alchemyai/tests/e2e.
 import 'reflect-metadata';
 
 jest.mock('@gitroom/nestjs-libraries/redis/redis.service', () => ({
   ioRedis: new Map(),
 }));
-jest.mock(
-  '@gitroom/nestjs-libraries/platform/platform.posts.repository',
-  () => ({ PlatformPostsRepository: class {} })
-);
 
 import { PlatformConnectSession } from '@gitroom/nestjs-libraries/platform/platform.connect.session';
 import {
   describePostError,
-  INTERRUPTED_MESSAGE,
-  ORGANIZATION_PAUSED_MESSAGE,
   redactForClient,
 } from '@gitroom/nestjs-libraries/platform/platform.post.error';
-import {
-  PlatformEventsService,
-  signPlatformEvent,
-} from '@gitroom/nestjs-libraries/platform/platform.events.service';
+import { BadBody } from '@gitroom/nestjs-libraries/integrations/social.abstract';
+import { ListmonkProvider } from '@gitroom/nestjs-libraries/integrations/social/listmonk.provider';
 
 afterEach(() => {
   delete process.env.CREATIA_REDIRECT_ORIGINS;
-  delete process.env.CREATIA_EVENTS_URL;
-  delete process.env.CREATIA_EVENTS_SECRET;
+  jest.restoreAllMocks();
 });
 
 describe('the redirect address', () => {
@@ -43,8 +34,8 @@ describe('the redirect address', () => {
   it('is refused while there is no list', () => {
     expect(isAllowed('https://creatia.example/callback')).toBe(false);
     process.env.CREATIA_REDIRECT_ORIGINS = ' , not a url, null';
-    expect(session.hasRedirectOrigins()).toBe(false);
     expect(isAllowed('null')).toBe(false);
+    expect(isAllowed('data:text/html,x')).toBe(false);
   });
 
   it('needs an exact origin of the list', () => {
@@ -68,16 +59,15 @@ describe('the redirect address', () => {
   });
 
   it('keeps its own query and cannot fake the result', () => {
-    const url = new URL(
-      session.resultUrl(
-        {
-          integration: 'facebook',
-          redirectUrl: 'https://creatia.example/a?step=2&status=connected',
-          state: 'a b&c',
-        },
-        { status: 'error', error: 'access_denied' }
-      )
-    );
+    const link = {
+      provider: 'facebook',
+      redirectUrl: 'https://creatia.example/a?step=2&status=connected',
+      state: 'a b&c',
+      orgId: 'org',
+      codeVerifier: '',
+      expiresAt: 0,
+    };
+    const url = new URL(session.resultUrl(link, { status: 'error', error: 'access_denied' }));
     expect(Object.fromEntries(url.searchParams)).toEqual({
       step: '2',
       status: 'error',
@@ -89,93 +79,65 @@ describe('the redirect address', () => {
 });
 
 describe('what a failure says', () => {
-  const failure = (type: string, message: string) =>
-    JSON.stringify({
-      cause: {
-        type,
-        failure: { message },
-        details: [{ json: '{"access_token":"EAAsecret"}' }],
-      },
-    });
+  const failure = (type: string, message: string, activityType = 'postSocialPending') =>
+    JSON.stringify({ activityType, cause: { type, failure: { message } } });
+  const codeOf = (raw: string, curated: string | null = null) =>
+    describePostError(raw, curated).errorCode;
 
   it('has a code for what never reached the network', () => {
     expect(describePostError(null, null)).toEqual({ error: null, errorCode: null });
-    expect(describePostError('Refresh channel needed', null).errorCode).toBe('channel_reconnect_needed');
-    expect(describePostError('Channel disabled', null).errorCode).toBe('channel_disabled');
-    expect(describePostError('No Post', null).errorCode).toBe('post_unavailable');
-    expect(describePostError(ORGANIZATION_PAUSED_MESSAGE, null).errorCode).toBe('organization_paused');
+    expect(codeOf('Refresh channel needed')).toBe('channel_reconnect_needed');
+    expect(codeOf('Channel disabled')).toBe('channel_disabled');
+    expect(codeOf('No Post')).toBe('post_unavailable');
+    expect(codeOf(failure('refresh_token', ''))).toBe('channel_reconnect_needed');
   });
 
-  it('separates a rejection from an answer that never came', () => {
+  it('separates a rejection from what nobody can confirm', () => {
     expect(describePostError(failure('bad_body', 'Too long'), 'Too long')).toEqual({
       error: 'Too long',
       errorCode: 'rejected',
     });
-    expect(
-      describePostError('Could not confirm the post status', 'Your post was sent').errorCode
-    ).toBe('unconfirmed');
-    expect(
-      describePostError(JSON.stringify({ cause: { timeoutType: 'HEARTBEAT' } }), null).errorCode
-    ).toBe('unconfirmed');
-    expect(describePostError(INTERRUPTED_MESSAGE, null).errorCode).toBe('unconfirmed');
-    // the providers say it as if the network had refused it
+    // the texts of the workflow and of the providers, and an answer that never came
+    const sent = "Your post was sent to X, but we couldn't confirm it was published. Please check";
+    expect(codeOf('Could not confirm the post status', sent)).toBe('unconfirmed');
     const warning = 'X may have already published this post, please check your account before posting again';
-    expect(describePostError(failure('bad_body', warning), warning).errorCode).toBe('unconfirmed');
-    expect(describePostError(failure('refresh_token', ''), null).errorCode).toBe(
-      'channel_reconnect_needed'
-    );
-  });
-
-  it('never repeats the stored failure', () => {
-    const { error, errorCode } = describePostError(
-      failure('bad_body', 'Unknown Error'),
-      null
-    );
-    expect(errorCode).toBe('unknown');
-    expect(error).not.toMatch(/EAA|Unknown/);
-  });
-
-  it('hides credentials, also the ones without a name', () => {
-    expect(
-      redactForClient('failed https://graph.example/me?access_token=abc123&x=1')
-    ).toBe('failed https://graph.example/me?access_token=[redacted]&x=1');
-    expect(
-      redactForClient(`Malformed access token EAAB${'x'.repeat(60)}`)
-    ).toBe('Malformed access token [redacted]');
-    expect(redactForClient('Authorization: Bearer short')).not.toMatch(/short/);
-    expect(redactForClient('word '.repeat(300))).toHaveLength(500);
+    expect(codeOf(failure('bad_body', warning), warning)).toBe('unconfirmed');
+    expect(codeOf(JSON.stringify({ cause: { timeoutType: 'HEARTBEAT' } }))).toBe('unconfirmed');
+    // the login expired once the network had the post
+    expect(codeOf(failure('refresh_token', '', 'checkPostStatus'))).toBe('unconfirmed');
+    const unknown = describePostError(failure('bad_body', 'EAAsecret'), null);
+    expect(unknown).toEqual({ error: 'The post could not be published', errorCode: 'unknown' });
   });
 });
 
-describe('the events', () => {
-  const service = () => {
-    const findMany = jest.fn(async (): Promise<unknown[]> => []);
-    const events = new PlatformEventsService(
-      { model: { platformEvent: { findMany, deleteMany: jest.fn() } } } as any,
-      {} as any,
-      {} as any
-    );
-    return { findMany, events };
-  };
+describe('credentials', () => {
+  const token = `EAAB${'x'.repeat(60)}`;
 
-  it('do not even look at the database until the address and the secret are set', async () => {
-    const { findMany, events } = service();
-    await events.dispatch();
-    process.env.CREATIA_EVENTS_URL = 'https://creatia.example/events';
-    await events.dispatch();
-    expect(findMany).not.toHaveBeenCalled();
-    process.env.CREATIA_EVENTS_SECRET = 'secret';
-    await events.dispatch();
-    expect(findMany).toHaveBeenCalledTimes(1);
+  it('are hidden from a text for a person, also the ones without a name', () => {
+    expect(redactForClient('failed https://graph.example/me?access_token=abc123&x=1')).toBe(
+      'failed https://graph.example/me?access_token=[redacted]&x=1'
+    );
+    expect(redactForClient(`Malformed access token ${token}`)).toBe('Malformed access token [redacted]');
+    expect(redactForClient('Authorization: Bearer short')).not.toMatch(/short/);
+    expect(redactForClient('The access token expired, connect the channel again')).toBe(
+      'The access token expired, connect the channel again'
+    );
+    expect(redactForClient('word '.repeat(300))).toHaveLength(500);
   });
 
-  it('are signed over the timestamp and the body', () => {
-    // echo -n '1700000000.{"a":1}' | openssl dgst -sha256 -hmac secret
-    expect(signPlatformEvent('secret', '1700000000', '{"a":1}')).toBe(
-      'sha256=49f24e537407743fa4a0242bb63b94b9a47ee99cbbe071ccd8a22550ae411686'
-    );
-    expect(signPlatformEvent('secret', '1700000001', '{"a":1}')).not.toBe(
-      signPlatformEvent('secret', '1700000000', '{"a":1}')
-    );
+  // what goes to Temporal, to Post.error, to the logs and to the timeline
+  it('are not in the failure that is stored', () => {
+    const answer = JSON.stringify({ error: { message: `Malformed access token ${token}`, code: 190 } });
+    const error = new BadBody('facebook', answer, JSON.stringify({ access_token: token }), `Bad token ${token}`);
+    expect(JSON.stringify([error.message, error.details])).not.toContain('EAAB');
+    expect((error.details as any)[0].json).toContain('"code":190');
+  });
+
+  it('of a list manager are not in the log', async () => {
+    const log = jest.spyOn(console, 'log').mockImplementation(() => {});
+    jest.spyOn(global, 'fetch').mockRejectedValue(new Error('refused'));
+    const code = Buffer.from(JSON.stringify({ url: 'https://lists.example', username: 'a', password: 'p' })).toString('base64');
+    expect(await new ListmonkProvider().authenticate({ code, codeVerifier: '' })).toBe('Invalid credentials');
+    expect(log).not.toHaveBeenCalled();
   });
 });

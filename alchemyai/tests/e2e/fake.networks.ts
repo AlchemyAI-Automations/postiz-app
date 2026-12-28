@@ -1,12 +1,14 @@
 // The outside world of the end to end tests, all inside this process: the four
-// networks of the live instance, two WordPress sites, a list manager, a short
-// link service, the bucket of the media by reference, public pages of others
-// and the events receiver of Creatia. 127.0.0.2 is the internet for the servers
-// under test (alchemyai/verify/public.loopback.cjs) and 127.0.0.1 their private
-// network, where a server counts whoever gets in.
+// networks that publish today, two WordPress sites, a short link service, the
+// bucket of the media by reference and the public pages of others. 127.0.0.2 is
+// the internet for the servers under test (alchemyai/verify/public.loopback.cjs)
+// and 127.0.0.1 their private network, where a server counts whoever gets in.
+//
+// The four networks are strict. A request with the token of another account,
+// without its version header, or with a picture or a container that they did
+// not give before, is refused. What becomes public is written down.
 import http from 'node:http';
 import https from 'node:https';
-import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { deflateSync } from 'node:zlib';
 
@@ -17,7 +19,6 @@ export type FakeRequest = {
   query: URLSearchParams;
   headers: http.IncomingHttpHeaders;
   raw: string;
-  at: number;
 };
 type Answer = {
   status?: number;
@@ -27,6 +28,12 @@ type Answer = {
 type Rule = (
   request: FakeRequest
 ) => Answer | undefined | Promise<Answer | undefined>;
+export type Publication = {
+  network: string;
+  account: string;
+  text: string;
+  media: string[];
+};
 
 export const secrets = {
   blogPassword: 'blog-password-that-nobody-may-see',
@@ -67,15 +74,25 @@ const picture = (() => {
   ]);
 })();
 
+const refused = (message: string, status = 400): Answer => ({
+  status,
+  body: { error: { message: `fake network: ${message}`, code: 100 } },
+});
+
 export class FakeNetworks {
   requests: FakeRequest[] = [];
+  publications: Publication[] = [];
   // whoever got to the private network of the servers
   privateRequests: string[] = [];
-  // Facebook
+  // the account of every token that can publish
+  accounts: Record<string, string> = {};
+  // Facebook, for whoever connects
   facebookPages = ['page-1', 'page-2'];
   // the clicks of every short link, and who made it
   shortLinks: Record<string, { tenantId: string; clicks: number }> = {};
 
+  // the pictures and containers that were given, before they are published
+  private given: Record<string, { account: string; media: string; text: string; isReady: boolean }> = {};
   private rules: Rule[] = [];
   private servers: http.Server[] = [];
   private count = 0;
@@ -94,22 +111,19 @@ export class FakeNetworks {
     this.rules = [];
   }
 
-  to(host: string, method = '', path: string | RegExp = '') {
+  to(host: string, method = '', path = '') {
     return this.requests.filter(
       (request) =>
         request.host === host &&
         (!method || request.method === method) &&
-        (typeof path === 'string'
-          ? request.path.includes(path)
-          : path.test(request.path))
+        request.path.includes(path)
     );
   }
 
-  // Every attempt to deliver an event, answered or not
-  get deliveries() {
-    return this.to('creatia.fake.test', 'POST', '/api/postiz/events').map(
-      (request) => ({ ...request, body: JSON.parse(request.raw) })
-    );
+  published(text: string) {
+    return this.publications
+      .filter((publication) => publication.text.includes(text))
+      .sort((a, b) => a.network.localeCompare(b.network));
   }
 
   async start() {
@@ -126,9 +140,7 @@ export class FakeNetworks {
       this.privateRequests.push(`${req.method} ${req.headers.host}${req.url}`);
       res.end('private');
     };
-    await listen(http.createServer(visible), 80, '127.0.0.2');
     await listen(https.createServer(tls, visible), 443, '127.0.0.2');
-    await listen(http.createServer(hidden), 80, '127.0.0.1');
     await listen(https.createServer(tls, hidden), 443, '127.0.0.1');
   }
 
@@ -152,7 +164,6 @@ export class FakeNetworks {
       query: url.searchParams,
       headers: req.headers,
       raw: Buffer.concat(chunks).toString(),
-      at: Date.now(),
     };
     this.requests.push(request);
 
@@ -172,26 +183,46 @@ export class FakeNetworks {
     res.end(
       request.method === 'HEAD'
         ? undefined
-        : isBinary
-        ? body
-        : typeof body === 'string'
+        : isBinary || typeof body === 'string'
         ? body
         : JSON.stringify(body ?? {})
     );
   }
 
-  private next() {
+  private give(prefix: string, account: string, media: string, text = '', isReady = true) {
+    const id = `${prefix}${++this.count}`;
+    this.given[id] = { account, media, text, isReady };
+    return id;
+  }
+
+  // Null when one of them was not given to that account, or not uploaded
+  private take(account: string, ids: string[]) {
+    const items = ids.map((id) => this.given[id]);
+    return items.every((item) => item?.isReady && item.account === account)
+      ? items
+      : null;
+  }
+
+  private publish(network: string, account: string, text: string, media: string[]) {
+    this.publications.push({ network, account, text, media });
     return String(++this.count);
   }
 
   private usual(request: FakeRequest): Answer {
-    if (request.host.startsWith('blog-')) {
+    const { host, path, query } = request;
+    if (host.startsWith('blog-')) {
       return this.wordpress(request);
     }
-    if (request.host === 'graph.facebook.com') {
-      return this.facebook(request);
+    if (host === 'graph.facebook.com') {
+      return this.meta(request);
     }
-    if (request.host === 'media.fake.test') {
+    if (host === 'api.x.com') {
+      return this.x(request);
+    }
+    if (host.endsWith('linkedin.com')) {
+      return this.linkedin(request);
+    }
+    if (host === 'media.fake.test') {
       return {
         body: picture,
         headers: {
@@ -200,44 +231,53 @@ export class FakeNetworks {
         },
       };
     }
-    if (request.host === 'dub.fake.test') {
-      const link = this.shortLinks[request.query.get('key')!];
+    if (host === 'dub.fake.test') {
+      const link = this.shortLinks[query.get('key')!];
       return { body: link && { url: 'https://example.com/', ...link } };
     }
-    if (request.host === 'api.x.com' && request.path === '/2/tweets') {
-      return { status: 201, body: { data: { id: this.next() } } };
-    }
-    if (request.host.endsWith('linkedin.com')) {
-      return this.linkedin(request);
-    }
-    if (request.host === 'lists.fake.test') {
-      return {
-        body: { data: { 'app.site_name': 'Lists', 'app.logo_url': '' } },
-      };
-    }
-    return {};
+    return path ? {} : refused('nothing here', 404);
   }
 
   private wordpress({ host, path, raw, headers }: FakeRequest): Answer {
-    const password = Buffer.from(
-      (headers.authorization || '').replace('Basic ', ''),
-      'base64'
-    )
-      .toString()
-      .split(':')[1];
+    const [, password] = Buffer.from((headers.authorization || '').replace('Basic ', ''), 'base64').toString().split(':');
     if (password !== secrets.blogPassword) {
       return { status: 401, body: { code: 'incorrect_password' } };
     }
     if (path === '/wp-json/wp/v2/users/me') {
       return { body: { id: 1, name: `Blog ${host}`, avatar_urls: {} } };
     }
-    const id = this.next();
+    const id = this.publish('wordpress', host, JSON.parse(raw).title, []);
     return { status: 201, body: { id, link: `https://${host}/post-${id}` } };
   }
 
-  private linkedin({ path }: FakeRequest): Answer {
+  private x({ path, raw, headers }: FakeRequest): Answer {
+    const token = /oauth_token="([^"]+)"/.exec(headers.authorization || '')?.[1];
+    const account = this.accounts[token || ''];
+    if (!account) {
+      return refused('not signed by an account', 401);
+    }
+    if (path === '/2/media/upload/initialize') {
+      const id = this.give('', account, JSON.parse(raw).media_type, '', false);
+      return { body: { data: { id } } };
+    }
+    const [, id, step] = /^\/2\/media\/upload\/(\d+)\/(append|finalize)$/.exec(path) || [];
+    if (id) {
+      this.given[id].isReady ||= step === 'append' && raw.includes('PNG');
+      return { body: { data: { id } } };
+    }
+    if (path !== '/2/tweets') {
+      return refused(path, 404);
+    }
+    const { text, media } = JSON.parse(raw);
+    const pictures = this.take(account, media?.media_ids || []);
+    return pictures
+      ? { status: 201, body: { data: { id: this.publish('x', account, text, pictures.map((p) => p.media)) } } }
+      : refused('a media that is not there');
+  }
+
+  private linkedin({ path, method, raw, headers, query }: FakeRequest): Answer {
     if (path === '/oauth/v2/accessToken') {
-      const turn = this.next();
+      const turn = ++this.count;
       return {
         body: {
           access_token: `${secrets.linkedinToken}-${turn}`,
@@ -253,39 +293,105 @@ export class FakeNetworks {
     if (path === '/v2/me') {
       return { body: { vanityName: 'person' } };
     }
-    if (path === '/rest/posts') {
-      return {
-        status: 201,
-        headers: { 'x-restli-id': `urn:li:share:${this.next()}` },
-      };
+
+    const account = this.accounts[(headers.authorization || '').replace('Bearer ', '')];
+    if (!account) {
+      return refused('not signed by an account', 401);
     }
-    return { status: 201, body: { object: `urn:li:comment:${this.next()}` } };
+    if (headers['linkedin-version'] !== '202601' || headers['x-restli-protocol-version'] !== '2.0.0') {
+      return refused('without its versions', 426);
+    }
+    if (path === '/rest/images' && query.get('action') === 'initializeUpload') {
+      const { owner } = JSON.parse(raw).initializeUploadRequest;
+      const image = this.give('urn:li:image:', account, 'image/png', '', false);
+      return owner === `urn:li:person:${account}`
+        ? { body: { value: { image, uploadUrl: `https://www.linkedin.com/dms-uploads/${image}` } } }
+        : refused('the owner is another person');
+    }
+    if (method === 'PUT' && path.startsWith('/dms-uploads/')) {
+      this.given[path.split('/')[2]].isReady = raw.includes('PNG');
+      return { status: 201 };
+    }
+    if (path !== '/rest/posts') {
+      return refused(path, 404);
+    }
+    const { author, commentary, content } = JSON.parse(raw);
+    const pictures = this.take(account, content?.media ? [content.media.id] : []);
+    if (!pictures || author !== `urn:li:person:${account}`) {
+      return refused('a picture or an author of somebody else');
+    }
+    const id = this.publish('linkedin', account, commentary, pictures.map((p) => p.media));
+    return { status: 201, headers: { 'x-restli-id': `urn:li:share:${id}` } };
   }
 
-  private facebook({ path: fullPath, method, query }: FakeRequest): Answer {
-    const path = fullPath.replace(/^\/v[\d.]+/, '');
-    const picture = { data: { url: '' } };
+  // Facebook and Instagram
+  private meta(request: FakeRequest): Answer {
+    const path = request.path.replace(/^\/v[\d.]+/, '');
+    return request.method === 'POST'
+      ? this.metaPublishes(path, request)
+      : this.metaAnswers(path, request);
+  }
 
+  private metaPublishes(path: string, { query, raw }: FakeRequest): Answer {
+    const [, account, action] = path.split('/');
+    if (this.accounts[query.get('access_token') || ''] !== account) {
+      return refused('the token is of another account');
+    }
+    const body = raw ? JSON.parse(raw) : {};
+    if (action === 'photos') {
+      return body.url && body.published === false
+        ? { body: { id: this.give(`${account}_`, account, body.url) } }
+        : refused('no picture');
+    }
+    if (action === 'media') {
+      const url = query.get('image_url');
+      return url
+        ? { body: { id: this.give('', account, url, query.get('caption') || '') } }
+        : refused('no picture');
+    }
+
+    const isFeed = action === 'feed';
+    if (!isFeed && action !== 'media_publish') {
+      return refused(path, 404);
+    }
+    const items = this.take(
+      account,
+      isFeed
+        ? (body.attached_media || []).map((media: any) => media.media_fbid)
+        : [query.get('creation_id') || '']
+    );
+    if (!items) {
+      return refused('a container that was not given');
+    }
+    const id = `${account}_${this.publish(
+      isFeed ? 'facebook' : 'instagram',
+      account,
+      isFeed ? body.message : items[0].text,
+      items.map((item) => item.media)
+    )}`;
+    return { body: { id, permalink_url: `https://www.facebook.com/${id}` } };
+  }
+
+  private metaAnswers(path: string, { query }: FakeRequest): Answer {
+    const picture = { data: { url: '' } };
+    const fields = query.get('fields') || '';
     if (path === '/oauth/access_token') {
       return { body: { access_token: secrets.facebookUserToken } };
     }
     if (path === '/me/permissions') {
-      return {
-        body: {
-          data: [
-            'pages_show_list',
-            'business_management',
-            'pages_manage_posts',
-            'pages_manage_engagement',
-            'pages_read_engagement',
-            'read_insights',
-            'instagram_basic',
-            'instagram_content_publish',
-            'instagram_manage_comments',
-            'instagram_manage_insights',
-          ].map((permission) => ({ permission, status: 'granted' })),
-        },
-      };
+      const permissions = [
+        'pages_show_list',
+        'business_management',
+        'pages_manage_posts',
+        'pages_manage_engagement',
+        'pages_read_engagement',
+        'read_insights',
+        'instagram_basic',
+        'instagram_content_publish',
+        'instagram_manage_comments',
+        'instagram_manage_insights',
+      ];
+      return { body: { data: permissions.map((permission) => ({ permission, status: 'granted' })) } };
     }
     if (path === '/me') {
       return { body: { id: 'fb-user', name: 'Person', picture } };
@@ -308,36 +414,18 @@ export class FakeNetworks {
       return { body: { data: [{ id: 'business' }] } };
     }
     if (path === '/business/owned_pages') {
-      return {
-        body: {
-          data: [
-            { id: 'page-without-permission', name: 'Not granted', picture },
-          ],
-        },
-      };
+      return { body: { data: [{ id: 'page-without-permission', name: 'Not granted', picture }] } };
     }
-    if (method === 'GET' && query.get('fields') === 'status_code,status') {
-      return { body: { status_code: 'FINISHED' } };
+    if (path === '/business/client_pages') {
+      return { body: { data: [] } };
     }
-    if (method === 'GET' && query.get('fields') === 'permalink') {
+    if (fields === 'status_code,status') {
+      return { body: { status_code: this.given[path.slice(1)] ? 'FINISHED' : 'ERROR' } };
+    }
+    if (fields === 'permalink') {
       return { body: { permalink: `https://www.instagram.com/p${path}` } };
     }
-    if (method === 'GET' && query.get('fields')?.startsWith('access_token')) {
-      return { body: { access_token: secrets.facebookPageToken } };
-    }
-    if (method === 'GET') {
-      const id = path.slice(1);
-      return {
-        body: id === 'business/client_pages' ? { data: [] } : { id, name: `Account ${id}`, username: id },
-      };
-    }
-
-    const id = `${path.split('/')[1]}_${this.next()}`;
-    return {
-      body: { id, post_id: id, permalink_url: `https://www.facebook.com/${id}` },
-    };
+    const id = path.slice(1);
+    return { body: { id, name: `Account ${id}`, username: id, access_token: secrets.facebookPageToken } };
   }
 }
-
-export const digest = (text: string) =>
-  createHash('sha256').update(text).digest('hex').slice(0, 12);
