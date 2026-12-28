@@ -42,6 +42,11 @@ export class AutopostRepository {
       where: {
         id,
         deletedAt: null,
+        // AlchemyAI: every run checks it, whoever started the workflow
+        organization: {
+          deletedAt: null,
+          NOT: { platform: { pausedAt: { not: null } } },
+        },
       },
     });
   }

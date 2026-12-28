@@ -21,7 +21,10 @@ import {
 } from '@gitroom/nestjs-libraries/temporal/temporal.search.attribute';
 import { OpenaiService } from '@gitroom/nestjs-libraries/openai/openai.service';
 import { UploadFactory } from '@gitroom/nestjs-libraries/upload/upload.factory';
-import { getSsrfSafeDispatcher } from '@gitroom/nestjs-libraries/dtos/webhooks/ssrf.safe.dispatcher';
+import {
+  fetchPublicHttps,
+  readAtMost,
+} from '@gitroom/nestjs-libraries/platform/public.https.fetch';
 const parser = new Parser();
 
 interface WorkflowChannelsState {
@@ -140,9 +143,7 @@ export class AutopostService {
     try {
       // fetched through the SSRF guard (every redirect hop is checked), only
       // the parsing is left to rss-parser
-      const response = await fetch(url, {
-        // @ts-ignore — undici option, not in lib.dom fetch types
-        dispatcher: getSsrfSafeDispatcher(),
+      const response = await fetchPublicHttps(url, {
         signal: AbortSignal.timeout(60000),
         // same headers rss-parser's parseURL sent, some feed hosts need them
         headers: {
@@ -166,7 +167,7 @@ export class AutopostService {
       }
 
       const { items } = await parser.parseString(
-        decoder.decode(await response.arrayBuffer())
+        decoder.decode(await readAtMost(response))
       );
       const findLast = items.reduce(
         (all: any, current: any) => {
@@ -217,11 +218,12 @@ export class AutopostService {
 
   async loadUrl(url: string) {
     try {
-      const response = await fetch(url, {
-        // @ts-ignore — undici option, not in lib.dom fetch types
-        dispatcher: getSsrfSafeDispatcher(),
+      const response = await fetchPublicHttps(url, {
+        signal: AbortSignal.timeout(60000),
       });
-      const loadDom = new JSDOM(await response.text());
+      const loadDom = new JSDOM(
+        new TextDecoder().decode(await readAtMost(response))
+      );
       loadDom.window.document
         .querySelectorAll('script')
         .forEach((s) => s.remove());

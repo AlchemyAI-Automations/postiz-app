@@ -11,7 +11,7 @@ import { WebhooksDto } from '@gitroom/nestjs-libraries/dtos/webhooks/webhooks.dt
 import { PostsService } from '@gitroom/nestjs-libraries/database/prisma/posts/posts.service';
 import { CreateTagDto } from '@gitroom/nestjs-libraries/dtos/posts/create.tag.dto';
 import { IntegrationService } from '@gitroom/nestjs-libraries/database/prisma/integrations/integration.service';
-import { getSsrfSafeDispatcher } from '@gitroom/nestjs-libraries/dtos/webhooks/ssrf.safe.dispatcher';
+import { fetchPublicHttps } from '@gitroom/nestjs-libraries/platform/public.https.fetch';
 
 // The services of the panel save with an upsert: an id that is not of the
 // organization creates a new row instead of failing. Here it is a 404, and so
@@ -44,7 +44,12 @@ export class PlatformContentService {
     for (const channel of channels) {
       this.own(own, channel?.id, 'Integration');
     }
-    return channels.map(({ id }) => ({ id }));
+
+    const ids = channels.map(({ id }) => id);
+    if (new Set(ids).size !== ids.length) {
+      throw new HttpException({ msg: 'integrations has a repeated id' }, 400);
+    }
+    return ids.map((id) => ({ id }));
   }
 
   private describeSet({ id, name, content, createdAt, updatedAt }: Sets) {
@@ -160,6 +165,9 @@ export class PlatformContentService {
       url: webhook.url,
       // an empty list means every channel
       integrations: webhook.integrations.map(({ integration }) => integration),
+      // it had a channel of another organization, and it is never called:
+      // save it again with the ones it needs
+      inconsistent: webhook.isInconsistent,
       createdAt: webhook.createdAt,
     }));
   }
@@ -186,10 +194,19 @@ export class PlatformContentService {
   // The same body that a published post sends, with a post that does not exist
   async testWebhook(orgId: string, id: string) {
     const webhook = this.own(await this.webhooks(orgId), id, 'Webhook');
+    if (webhook.inconsistent) {
+      throw new HttpException(
+        {
+          msg: 'This webhook had a channel of another organization, save it again',
+          code: 'webhook_inconsistent',
+        },
+        409
+      );
+    }
     const [channel] = webhook.integrations;
 
     try {
-      const response = await fetch(webhook.url, {
+      const response = await fetchPublicHttps(webhook.url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify([
@@ -209,9 +226,8 @@ export class PlatformContentService {
           },
         ]),
         signal: AbortSignal.timeout(15000),
-        // @ts-ignore — undici option, not in lib.dom fetch types
-        dispatcher: getSsrfSafeDispatcher(),
       });
+      await response.body?.cancel();
       return { delivered: response.ok, status: response.status };
     } catch (err) {
       return { delivered: false, status: null };

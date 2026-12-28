@@ -14,6 +14,17 @@ export class Dub implements ShortLinking {
   shortLinkDomain = DUB_SHORT_LINK_DOMAIN;
 
   async linksStatistics(links: string[]) {
+    return (await this.loadLinks(links)).map(({ tenantId, ...link }) => link);
+  }
+
+  // AlchemyAI: Dub keeps the organization that created each link (tenantId)
+  async ownLinksStatistics(links: string[], organizationId: string) {
+    return (await this.loadLinks(links))
+      .filter(({ tenantId }) => tenantId === organizationId)
+      .map(({ tenantId, ...link }) => link);
+  }
+
+  private async loadLinks(links: string[]) {
     return Promise.all(
       links.map(async (link) => {
         const response = await (
@@ -29,6 +40,7 @@ export class Dub implements ShortLinking {
           short: link,
           original: response.url,
           clicks: response.clicks,
+          tenantId: response.tenantId,
         };
       })
     );

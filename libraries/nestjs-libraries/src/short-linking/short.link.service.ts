@@ -136,7 +136,9 @@ export class ShortLinkService {
     );
   }
 
-  async getStatistics(messages: string[]) {
+  // AlchemyAI: with an organization, only the links that it created. A provider
+  // that cannot tell whose link it is gives none of them
+  async getStatistics(messages: string[], organizationId?: string) {
     if (ShortLinkService.provider.shortLinkDomain === 'empty') {
       return [];
     }
@@ -153,6 +155,13 @@ export class ShortLinkService {
     if (!urls) {
       // No URLs found, return the original text
       return [];
+    }
+
+    if (organizationId) {
+      return (
+        ShortLinkService.provider.ownLinksStatistics?.(urls, organizationId) ||
+        []
+      );
     }
 
     return ShortLinkService.provider.linksStatistics(urls);
