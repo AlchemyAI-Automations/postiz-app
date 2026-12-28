@@ -4,7 +4,10 @@ import {
   PrismaRepository,
   PrismaTransaction,
 } from '@gitroom/nestjs-libraries/database/prisma/prisma.service';
-import { lockOrganization } from '@gitroom/nestjs-libraries/platform/platform.connecting';
+import {
+  lockOrganization,
+  PENDING,
+} from '@gitroom/nestjs-libraries/platform/platform.connecting';
 import { ListPlatformOrganizationsDto } from '@gitroom/nestjs-libraries/dtos/platform/platform.dto';
 
 const select = {
@@ -94,7 +97,11 @@ export class PlatformOrganizationsRepository {
         deletedAt: null,
         platformUnconfirmed: null,
         organization: { deletedAt: null, platform: { isNot: null } },
-        OR: [{ refreshNeeded: true }, { inBetweenSteps: true }],
+        OR: [
+          { refreshNeeded: true },
+          { inBetweenSteps: true },
+          { internalId: { startsWith: PENDING } },
+        ],
       },
       select: {
         id: true,

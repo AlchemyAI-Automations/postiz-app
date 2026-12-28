@@ -21,6 +21,11 @@ type Connection = {
 };
 const connecting = new AsyncLocalStorage<Connection>();
 
+// A login of Facebook gives the same account id for Facebook and for Instagram:
+// until its page is chosen a channel has the id of its attempt, so two
+// connections at the same time are two channels
+export const PENDING = 'pending:';
+
 export const runPlatformConnection = <T>(
   connection: Connection,
   connect: () => Promise<T>
@@ -74,12 +79,7 @@ export class PlatformConnecting {
     ) => Promise<Integration | null>
   ) {
     const { attempt, state } = platformConnection()!;
-    // A login of Facebook gives the same account id for Facebook and for
-    // Instagram: until its page is chosen a channel has the id of its attempt,
-    // so two connections at the same time are two channels
-    const internalId = isBetweenSteps
-      ? `pending:${attempt}`
-      : account.internalId;
+    const internalId = isBetweenSteps ? PENDING + attempt : account.internalId;
     const rootInternalId =
       account.rootInternalId ||
       (isBetweenSteps ? account.internalId : undefined);

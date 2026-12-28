@@ -136,8 +136,11 @@ export class PlatformChannelsService {
 
     return {
       available: (network?.plugs || []) as any[],
-      // the ones that are set on each post, in its settings
-      internal: this._panel.getInternalPlugs(providerIdentifier).internalPlugs,
+      // the ones that are set on each post, in its settings. A channel of a
+      // network that was turned off keeps existing
+      internal: this._integrationManager.getSocialIntegration(providerIdentifier)
+        ? this._panel.getInternalPlugs(providerIdentifier).internalPlugs
+        : [],
       configured: configured.map((plug) => ({
         id: plug.id,
         func: plug.plugFunction,

@@ -36,8 +36,8 @@ type PostRow = Prisma.PostGetPayload<{ select: typeof select }>;
 
 export type ChangesPosition = { updatedAt: Date; id: string };
 
-// The state of the posts for Creatia: one row per post and channel, always
-// with the reason of a failure. Comments of a thread are part of their post.
+// The state of the posts for Creatia: one row per post, always with the reason
+// of a failure. The comments of a thread are part of their post.
 @Injectable()
 export class PlatformPostsRepository {
   constructor(
@@ -63,35 +63,35 @@ export class PlatformPostsRepository {
     };
   }
 
-  async list(organizationId: string, query: ListPlatformPostsDto) {
-    const { page = 0, limit = 50 } = query;
+  async list(
+    organizationId: string,
+    { page = 0, limit = 50, ...query }: ListPlatformPostsDto
+  ) {
+    // what is undefined does not filter
     const where: Prisma.PostWhereInput = {
       organizationId,
       deletedAt: null,
       parentPostId: null,
       publishDate: {
-        ...(query.startDate ? { gte: new Date(query.startDate) } : {}),
-        ...(query.endDate ? { lte: new Date(query.endDate) } : {}),
+        gte: query.startDate && new Date(query.startDate),
+        lte: query.endDate && new Date(query.endDate),
       },
-      ...(query.state?.length ? { state: { in: query.state } } : {}),
-      ...(query.integration?.length
-        ? { integrationId: { in: query.integration } }
-        : {}),
-      ...(query.group ? { group: query.group } : {}),
-      ...(query.batch ? { batchId: query.batch } : {}),
+      state: { in: query.state },
+      integrationId: { in: query.integration },
+      group: query.group,
+      batchId: query.batch,
     };
-
-    const [rows, total] = await Promise.all([
-      this._post.model.post.findMany({
-        where,
-        select,
-        orderBy: [{ publishDate: 'asc' }, { id: 'asc' }],
-        skip: page * limit,
-        take: limit,
-      }),
-      this._post.model.post.count({ where }),
-    ]);
-    return { posts: rows.map((row) => this.describe(row)), total };
+    const rows = await this._post.model.post.findMany({
+      where,
+      select,
+      orderBy: [{ publishDate: 'asc' }, { id: 'asc' }],
+      skip: page * limit,
+      take: limit,
+    });
+    return {
+      posts: rows.map((row) => this.describe(row)),
+      total: await this._post.model.post.count({ where }),
+    };
   }
 
   // The posts of every client that changed after a position, oldest first

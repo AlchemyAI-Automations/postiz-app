@@ -36,6 +36,7 @@ import {
 } from '@gitroom/nestjs-libraries/services/encryption.service';
 import {
   markWrongAccount,
+  PENDING,
   PlatformConnecting,
   platformConnection,
 } from '@gitroom/nestjs-libraries/platform/platform.connecting';
@@ -201,6 +202,10 @@ export class IntegrationService {
     >,
     provider: SocialProvider
   ) {
+    // AlchemyAI: also when a renewed token took the mark away
+    if (integration.internalId.startsWith(PENDING)) {
+      return true;
+    }
     return (
       !!provider?.pageRequiredToPost &&
       (integration.inBetweenSteps ||
