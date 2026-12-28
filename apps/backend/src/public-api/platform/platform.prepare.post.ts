@@ -11,14 +11,15 @@ export async function preparePublicPost(
   orgId: string,
   rawBody: any
 ) {
+  if (!Array.isArray(rawBody?.posts)) {
+    throw new HttpException({ msg: 'posts must be a list' }, 400);
+  }
   const body = await postsService.mapTypeToPost(
     {
       ...rawBody,
       // a date per channel is a dashboard feature, the public API keeps one
       // date for the whole request
-      posts: Array.isArray(rawBody?.posts)
-        ? rawBody.posts.map((post: any) => omit(post, 'date'))
-        : rawBody?.posts,
+      posts: rawBody.posts.map((post: any) => omit(post, 'date')),
     },
     orgId,
     rawBody?.type === 'draft' || true
@@ -42,6 +43,12 @@ export async function preparePublicPost(
   // Server-side validation — same rules as the dashboard, surfaced as a
   // readable 400 (see PostValidationExceptionFilter).
   const validation = await postsService.validatePosts(orgId, body.posts);
+
+  // createPost asks the same before writing
+  for (const post of body.posts) {
+    await postsService.assertOwnPosts(orgId, post);
+    await postsService.assertOwnMedia(orgId, post);
+  }
 
   return { body, validation };
 }
