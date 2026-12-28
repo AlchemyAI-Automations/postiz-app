@@ -1,9 +1,11 @@
 import { Injectable, ValidationPipe } from '@nestjs/common';
+import { TemporalService } from 'nestjs-temporal-core';
 import { SetsService } from '@gitroom/nestjs-libraries/database/prisma/sets/sets.service';
 import { SetsDto } from '@gitroom/nestjs-libraries/dtos/sets/sets.dto';
 import { SignatureService } from '@gitroom/nestjs-libraries/database/prisma/signatures/signature.service';
 import { SignatureDto } from '@gitroom/nestjs-libraries/dtos/signature/signature.dto';
 import { AutopostService } from '@gitroom/nestjs-libraries/database/prisma/autopost/autopost.service';
+import { AutopostRepository } from '@gitroom/nestjs-libraries/database/prisma/autopost/autopost.repository';
 import { AutopostDto } from '@gitroom/nestjs-libraries/dtos/autopost/autopost.dto';
 import { WebhooksService } from '@gitroom/nestjs-libraries/database/prisma/webhooks/webhooks.service';
 import { WebhooksDto } from '@gitroom/nestjs-libraries/dtos/webhooks/webhooks.dto';
@@ -32,9 +34,11 @@ export class PlatformContentService {
     private _setsService: SetsService,
     private _signatureService: SignatureService,
     private _autopostService: AutopostService,
+    private _autopostRepository: AutopostRepository,
     private _webhooksService: WebhooksService,
     private _postsService: PostsService,
-    private _integrationService: IntegrationService
+    private _integrationService: IntegrationService,
+    private _temporalService: TemporalService
   ) {}
 
   private kinds: Record<
@@ -71,12 +75,21 @@ export class PlatformContentService {
     autoposts: {
       dto: AutopostDto,
       load: (org) => this._autopostService.getAutoposts(org),
-      save: (org, body, id) =>
-        this._autopostService.createAutopost(
+      save: async (org, body, id) => {
+        const saved = await this._autopostRepository.createAutopost(
           org,
           { ...body, lastUrl: body.lastUrl || '' },
           id
-        ),
+        );
+        await this.runAutopost(org, saved.id, saved.active).catch(async (err) => {
+          // or trying again would make another one
+          if (!id) {
+            await this._autopostRepository.deleteAutopost(org, saved.id);
+          }
+          throw err;
+        });
+        return saved;
+      },
       delete: (org, id) => this._autopostService.deleteAutopost(org, id),
     },
     webhooks: {
@@ -145,14 +158,23 @@ export class PlatformContentService {
     return { id, deleted: true };
   }
 
-  async activateAutopost(orgId: string, id: string, active: boolean) {
-    await this.own(orgId, 'autoposts', id);
-    await this._autopostService.changeActive(orgId, id, active);
-    // that one does not say when it could not start, and starting it twice is
-    // starting it once
-    if (active && !(await this._autopostService.processCron(true, orgId, id))) {
+  // The service of the panel does not say when it could not start. One that did
+  // not stop asks if it is active before it does anything
+  private async runAutopost(orgId: string, id: string, active: boolean) {
+    const isDone = await this._temporalService.client
+      .getRawClient()!
+      .withDeadline(Date.now() + 15000, () =>
+        this._autopostService.processCron(active, orgId, id)
+      );
+    if (active && !isDone) {
       throw platformError(503, 'The autopost did not start, try again');
     }
+  }
+
+  async activateAutopost(orgId: string, id: string, active: boolean) {
+    await this.own(orgId, 'autoposts', id);
+    await this._autopostRepository.changeActive(orgId, id, active);
+    await this.runAutopost(orgId, id, active);
     return this.own(orgId, 'autoposts', id);
   }
 
