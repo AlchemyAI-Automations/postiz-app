@@ -158,6 +158,10 @@ export class ListPlatformPostsDto extends PageDto {
   endDate?: string;
 
   @IsOptional()
+  @IsDateString()
+  updatedSince?: string;
+
+  @IsOptional()
   @Transform(toList)
   @IsIn(states, { each: true })
   state?: (typeof states)[number][];

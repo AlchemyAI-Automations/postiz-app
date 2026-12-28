@@ -33,6 +33,10 @@ const select = {
 } satisfies Prisma.PostSelect;
 
 type PostRow = Prisma.PostGetPayload<{ select: typeof select }>;
+export type PostSchedule = Pick<
+  PostRow,
+  'state' | 'publishDate' | 'releaseId' | 'releaseURL'
+>;
 
 export type ChangesPosition = { updatedAt: Date; id: string };
 
@@ -76,6 +80,7 @@ export class PlatformPostsRepository {
         gte: query.startDate && new Date(query.startDate),
         lte: query.endDate && new Date(query.endDate),
       },
+      updatedAt: { gte: query.updatedSince && new Date(query.updatedSince) },
       state: { in: query.state },
       integrationId: { in: query.integration },
       group: query.group,
@@ -132,20 +137,16 @@ export class PlatformPostsRepository {
     return row ? this.describe(row) : null;
   }
 
-  // Like PostsRepository.changeDate, only while the post is as it was seen
-  async changeDate(
+  // Only while the post is as it was seen. False when it changed meanwhile
+  async reschedule(
     organizationId: string,
-    { id, state, publishDate }: Pick<PostRow, 'id' | 'state' | 'publishDate'>,
-    date: Date
+    id: string,
+    { state, publishDate }: PostSchedule,
+    data: PostSchedule
   ) {
     const { count } = await this._post.model.post.updateMany({
       where: { id, organizationId, state, publishDate, deletedAt: null },
-      data: {
-        publishDate: date,
-        state: state === 'DRAFT' ? 'DRAFT' : 'QUEUE',
-        releaseId: null,
-        releaseURL: null,
-      },
+      data,
     });
     return !!count;
   }
