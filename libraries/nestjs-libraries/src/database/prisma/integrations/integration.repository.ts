@@ -1,7 +1,4 @@
-import {
-  PrismaRepository,
-  PrismaTransaction,
-} from '@gitroom/nestjs-libraries/database/prisma/prisma.service';
+import { PrismaRepository } from '@gitroom/nestjs-libraries/database/prisma/prisma.service';
 import { Injectable } from '@nestjs/common';
 import { createHash } from 'crypto';
 import dayjs from 'dayjs';
@@ -15,8 +12,6 @@ import {
   EncryptionService,
   integrationEncryptedFields,
 } from '@gitroom/nestjs-libraries/services/encryption.service';
-import { recordReconnectNeeded } from '@gitroom/nestjs-libraries/platform/platform.transition';
-import { lockForConnecting } from '@gitroom/nestjs-libraries/platform/platform.connecting';
 
 @Injectable()
 export class IntegrationRepository {
@@ -28,38 +23,8 @@ export class IntegrationRepository {
     private _exisingPlugData: PrismaRepository<'exisingPlugData'>,
     private _customers: PrismaRepository<'customer'>,
     private _mentions: PrismaRepository<'mentions'>,
-    private _encryptionService: EncryptionService,
-    private _transaction: PrismaTransaction
+    private _encryptionService: EncryptionService
   ) {}
-
-  // AlchemyAI: this same repository inside of one transaction that holds the
-  // organization, for the writes that leave a channel connected. A pause or a
-  // deletion comes entirely before (and then nothing is written) or after.
-  connecting<T>(
-    org: string,
-    write: (repository: IntegrationRepository) => Promise<T>
-  ): Promise<T> {
-    return this._transaction.model.$transaction(
-      async (tx) => {
-        await lockForConnecting(tx, org);
-        const model = { model: tx } as any;
-        return write(
-          new IntegrationRepository(
-            model,
-            model,
-            model,
-            model,
-            model,
-            model,
-            this._encryptionService,
-            model
-          )
-        );
-      },
-      // saving the page of a channel also stores its picture
-      { maxWait: 10_000, timeout: 60_000 }
-    );
-  }
 
   private async decryptTokens<T extends Partial<Integration>>(
     integration: T | null
@@ -193,13 +158,6 @@ export class IntegrationRepository {
     const plug = await this._plugs.model.plugs.findFirst({
       where: {
         id: plugId,
-        // AlchemyAI: as it is now, not as it was when the post went out
-        activated: true,
-        integration: { deletedAt: null },
-        organization: {
-          deletedAt: null,
-          NOT: { platform: { pausedAt: { not: null } } },
-        },
       },
       include: {
         integration: true,
@@ -334,9 +292,19 @@ export class IntegrationRepository {
     return count ? { id: existing ? existing.id : id } : null;
   }
 
-  // AlchemyAI: the same mark as refreshNeeded, with its event
   disconnectChannel(org: string, id: string) {
-    return this.refreshNeeded(org, id);
+    return this._integration.model.integration.update({
+      select: {
+        id: true,
+      },
+      where: {
+        id,
+        organizationId: org,
+      },
+      data: {
+        refreshNeeded: true,
+      },
+    });
   }
 
   async getIntegrationByInternalId(org: string, internalId: string) {
@@ -623,43 +591,33 @@ export class IntegrationRepository {
   }
 
   async setBetweenRefreshSteps(id: string) {
-    // AlchemyAI: with its event
-    return this._transaction.model.$transaction(async (tx) => {
-      const { count } = await tx.integration.updateMany({
-        where: {
-          id,
-          inBetweenSteps: false,
-        },
-        data: {
-          inBetweenSteps: true,
-        },
-      });
-      if (count === 1) {
-        await recordReconnectNeeded(tx, id);
-      }
+    return this._integration.model.integration.update({
+      select: {
+        id: true,
+      },
+      where: {
+        id,
+      },
+      data: {
+        inBetweenSteps: true,
+      },
     });
   }
   // Only the attempt that flips the flag reports it, so parallel failed
   // refreshes of an already flagged channel do not notify again
   async refreshNeeded(org: string, id: string) {
-    // AlchemyAI: with its event
-    return this._transaction.model.$transaction(async (tx) => {
-      const { count } = await tx.integration.updateMany({
-        where: {
-          id,
-          organizationId: org,
-          refreshNeeded: false,
-        },
-        data: {
-          refreshNeeded: true,
-        },
-      });
-      if (count === 1) {
-        await recordReconnectNeeded(tx, id);
-      }
-
-      return count === 1;
+    const { count } = await this._integration.model.integration.updateMany({
+      where: {
+        id,
+        organizationId: org,
+        refreshNeeded: false,
+      },
+      data: {
+        refreshNeeded: true,
+      },
     });
+
+    return count === 1;
   }
 
   updateNameAndUrl(id: string, name: string, url: string) {

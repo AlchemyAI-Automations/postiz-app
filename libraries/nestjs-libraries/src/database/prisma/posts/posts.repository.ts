@@ -22,13 +22,6 @@ import {
   EncryptionService,
   integrationEncryptedFields,
 } from '@gitroom/nestjs-libraries/services/encryption.service';
-import {
-  applyTransition,
-  newSchedule,
-  notInFlight,
-  ownedByRun,
-  postEvent,
-} from '@gitroom/nestjs-libraries/platform/platform.transition';
 
 dayjs.extend(isoWeek);
 dayjs.extend(weekOfYear);
@@ -80,6 +73,8 @@ export class PostsRepository {
         state: 'QUEUE',
         deletedAt: null,
         parentPostId: null,
+        // AlchemyAI: the ones of Creatia go out by PlatformPublicationsService
+        organization: { platform: { is: null } },
       },
       select: {
         id: true,
@@ -544,41 +539,26 @@ export class PostsRepository {
                   tag: true,
                 },
               },
-              organization: {
-                select: { platform: { select: { organizationId: true } } },
-              },
             }
           : {}),
         childrenPost: true,
       },
     });
 
-    // AlchemyAI: whether Creatia created the organization travels with the
-    // channel, so publishing never has to ask for it
-    const { organization, ...row } = (post || {}) as any;
-    if (row.integration) {
-      row.integration.platform = !!organization?.platform;
-    }
-
-    return this.decryptIntegration(post ? (row as typeof post) : post);
+    return this.decryptIntegration(post);
   }
 
   updatePost(id: string, postId: string, releaseURL: string) {
-    // AlchemyAI: with its event, and only while this run has the post
-    return applyTransition(() =>
-      this._post.model.post.update({
-        where: {
-          id,
-          ...ownedByRun(),
-        },
-        data: {
-          state: 'PUBLISHED',
-          releaseURL,
-          releaseId: postId,
-          ...postEvent(id, 'post.published'),
-        },
-      })
-    );
+    return this._post.model.post.update({
+      where: {
+        id,
+      },
+      data: {
+        state: 'PUBLISHED',
+        releaseURL,
+        releaseId: postId,
+      },
+    });
   }
 
   updateReleaseId(
@@ -619,32 +599,24 @@ export class PostsRepository {
   }
 
   async changeState(id: string, state: State, err?: any, body?: any) {
-    // AlchemyAI: with its event, and only while this run has the post
-    const update = await applyTransition(() =>
-      this._post.model.post.update({
-        where: {
-          id,
-          ...ownedByRun(),
-        },
-        data: {
-          state,
-          ...(err
-            ? { error: typeof err === 'string' ? err : JSON.stringify(err) }
-            : {}),
-          ...(state === 'ERROR' ? postEvent(id, 'post.failed') : {}),
-        },
-        include: {
-          integration: {
-            select: {
-              providerIdentifier: true,
-            },
+    const update = await this._post.model.post.update({
+      where: {
+        id,
+      },
+      data: {
+        state,
+        ...(err
+          ? { error: typeof err === 'string' ? err : JSON.stringify(err) }
+          : {}),
+      },
+      include: {
+        integration: {
+          select: {
+            providerIdentifier: true,
           },
         },
-      })
-    );
-    if (!update) {
-      return update;
-    }
+      },
+    });
 
     if (state === 'ERROR' && err && body) {
       try {
@@ -672,32 +644,17 @@ export class PostsRepository {
     });
   }
 
-  // AlchemyAI: the posts get a new schedule, and none does if one of them is
-  // being sent right now. From here on a run of the previous schedule cannot
-  // claim them (platform.publishing.service.ts)
-  async startNewSchedule(orgId: string, ids: string[]) {
-    const where = { organizationId: orgId, id: { in: ids } };
-    const { count } = await this._post.model.post.updateMany({
-      where: { ...where, ...notInFlight() },
-      data: newSchedule,
-    });
-    return count === (await this._post.model.post.count({ where }));
-  }
-
   async changeDate(
     orgId: string,
     id: string,
     date: string,
     isDraft: boolean,
-    action: 'schedule' | 'update' = 'schedule',
-    // AlchemyAI: what the caller saw, the post may have changed since
-    seen?: { state: State; publishDate: Date }
+    action: 'schedule' | 'update' = 'schedule'
   ) {
     return this._post.model.post.update({
       where: {
         organizationId: orgId,
         id,
-        ...(action === 'schedule' ? { ...seen, ...notInFlight() } : {}),
       },
       data: {
         publishDate: dayjs(date).toDate(),
@@ -708,7 +665,6 @@ export class PostsRepository {
               state: isDraft ? 'DRAFT' : 'QUEUE',
               releaseId: null,
               releaseURL: null,
-              ...newSchedule,
             }
           : {}),
       },
@@ -802,7 +758,6 @@ export class PostsRepository {
           connect: {
             id: body.integration.id,
             organizationId: orgId,
-            deletedAt: null, // AlchemyAI
           },
         },
         ...(posts?.[posts.length - 1]?.id
@@ -1307,7 +1262,7 @@ export class PostsRepository {
 
   // AlchemyAI: scoped to the organization and to what is published. The id is
   // the one that the network gave, and a client can have a network that answers
-  // with the id of somebody else's draft: it is looked up as a release first
+  // with the id of somebody else's draft
   async getPostByForWebhookId(
     postId: string,
     integrationId: string,
@@ -1335,9 +1290,23 @@ export class PostsRepository {
       },
     };
 
+    const posts = await this._post.model.post.findMany({
+      where: {
+        ...scope,
+        id: postId,
+        deletedAt: null,
+        parentPostId: null,
+      },
+      select,
+    });
+
+    if (posts.length) {
+      return posts;
+    }
+
     // The running workflows pass the platform's post id, which updatePost
     // already stored on the row as releaseId before the webhook is sent.
-    const posts = await this._post.model.post.findMany({
+    return this._post.model.post.findMany({
       where: {
         ...scope,
         releaseId: postId,
@@ -1348,20 +1317,6 @@ export class PostsRepository {
         updatedAt: 'desc' as const,
       },
       take: 1,
-      select,
-    });
-
-    if (posts.length) {
-      return posts;
-    }
-
-    return this._post.model.post.findMany({
-      where: {
-        ...scope,
-        id: postId,
-        deletedAt: null,
-        parentPostId: null,
-      },
       select,
     });
   }

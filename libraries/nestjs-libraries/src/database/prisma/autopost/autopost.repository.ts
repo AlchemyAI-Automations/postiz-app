@@ -42,10 +42,15 @@ export class AutopostRepository {
       where: {
         id,
         deletedAt: null,
-        // AlchemyAI: every run checks it, whoever started the workflow
-        organization: {
-          deletedAt: null,
-          NOT: { platform: { pausedAt: { not: null } } },
+        // AlchemyAI: every run asks it, whoever started the workflow
+        NOT: {
+          organization: {
+            platform: { isNot: null },
+            OR: [
+              { deletedAt: { not: null } },
+              { platform: { pauses: { some: { endedAt: null } } } },
+            ],
+          },
         },
       },
     });

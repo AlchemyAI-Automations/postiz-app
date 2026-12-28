@@ -1,6 +1,5 @@
 import {
   BadRequestException,
-  ConflictException,
   Injectable,
   NotFoundException,
   ValidationPipe,
@@ -41,6 +40,7 @@ import { resolve, sep } from 'path';
 import { OpenaiService } from '@gitroom/nestjs-libraries/openai/openai.service';
 dayjs.extend(utc);
 import * as Sentry from '@sentry/nestjs';
+import { PlatformPublicationsService } from '@gitroom/nestjs-libraries/platform/platform.publications.service';
 import { TemporalService } from 'nestjs-temporal-core';
 import { TypedSearchAttributes } from '@temporalio/common';
 import {
@@ -77,7 +77,8 @@ export class PostsService {
     private _shortLinkService: ShortLinkService,
     private _openaiService: OpenaiService,
     private _temporalService: TemporalService,
-    private _refreshIntegrationService: RefreshIntegrationService
+    private _refreshIntegrationService: RefreshIntegrationService,
+    private _platformPublications: PlatformPublicationsService
   ) {}
 
   searchForMissingThreeHoursPosts() {
@@ -543,15 +544,12 @@ export class PostsService {
 
               if (!p.path) {
                 imageUpdateNeeded = true;
-                return this._mediaService.getOwnMediaById(orgId, p.id);
+                return this._mediaService.getMediaById(p.id, orgId);
               }
 
               // the normalizer may have replaced the file after the post was
               // composed; a record still processing publishes the original
-              const fresh = await this._mediaService.getOwnMediaById(
-                orgId,
-                p.id
-              );
+              const fresh = await this._mediaService.getMediaById(p.id, orgId);
               if (fresh?.status === 'ready' && fresh.path !== p.path) {
                 imageUpdateNeeded = true;
                 return { ...p, name: fresh.name, path: fresh.path };
@@ -971,6 +969,12 @@ export class PostsService {
     orgId: string,
     state: State
   ) {
+    // AlchemyAI: the ones of Creatia start by their publication, close to its
+    // date (PlatformPublicationsService)
+    if (await this._platformPublications.isPlatform(orgId)) {
+      return;
+    }
+
     try {
       const workflows = this._temporalService.client
         .getRawClient()
@@ -1147,6 +1151,31 @@ export class PostsService {
     return '';
   }
 
+  // AlchemyAI: the file of a media id is what is published
+  async assertOwnMedia(orgId: string, post: CreatePostDto['posts'][number]) {
+    const ids = (post.value || [])
+      .flatMap((p) => p.image || [])
+      .map((media) => media?.id)
+      .filter(Boolean);
+    if (
+      ids.length &&
+      (await this._mediaService.countMediaOfOtherOrganizations(orgId, ids))
+    ) {
+      throw new NotFoundException('Media not found');
+    }
+  }
+
+  // AlchemyAI: whether an id of a post is of somebody else
+  async assertOwnPosts(orgId: string, post: CreatePostDto['posts'][number]) {
+    const ids = (post.value || []).map((p) => p.id).filter(Boolean);
+    if (
+      ids.length &&
+      (await this._postRepository.countPostsOfOtherOrganizations(orgId, ids))
+    ) {
+      throw new NotFoundException('Post not found');
+    }
+  }
+
   async createPost(
     orgId: string,
     body: CreatePostDto,
@@ -1170,30 +1199,7 @@ export class PostsService {
       ) {
         throw new NotFoundException('Post not found');
       }
-      // AlchemyAI: nor the media, the file of a media id is what is published
-      const mediaIds = (post.value || [])
-        .flatMap((p) => p.image || [])
-        .map((media) => media?.id)
-        .filter(Boolean);
-      if (
-        mediaIds.length &&
-        (await this._mediaService.countMediaOfOtherOrganizations(
-          orgId,
-          mediaIds
-        ))
-      ) {
-        throw new NotFoundException('Media not found');
-      }
-      // AlchemyAI: a post that is being sent right now cannot start over
-      if (
-        body.type !== 'update' &&
-        postIds.length &&
-        !(await this._postRepository.startNewSchedule(orgId, postIds))
-      ) {
-        throw new ConflictException(
-          'This post is being published right now, try again in a few minutes'
-        );
-      }
+      await this.assertOwnMedia(orgId, post); // AlchemyAI
       const provider = this._integrationManager.getSocialIntegration(
         (post.settings as any)?.__type
       );
@@ -1214,7 +1220,8 @@ export class PostsService {
         content: removeLinks ? stripLinks(updateContent[i]) : updateContent[i],
       }));
 
-      const { posts } = await this._postRepository.createOrUpdatePost(
+      const save = (repository: PostsRepository) =>
+        repository.createOrUpdatePost(
         body.type,
         orgId,
         body.type === 'now'
@@ -1227,6 +1234,20 @@ export class PostsService {
         keepGroup,
         batchId
       );
+      // AlchemyAI: for a client of Creatia, together with its publication
+      const { posts } = (await this._platformPublications.isPlatform(orgId))
+        ? await this._platformPublications.change(
+            orgId,
+            {
+              ids: postIds,
+              group: post.group,
+              canRepublish:
+                !!body.republish || ['update', 'draft'].includes(body.type),
+            },
+            save,
+            (saved) => saved.posts.slice(0, 1).map(({ id }) => id)
+          )
+        : await save(this._postRepository);
 
       if (!posts?.length) {
         return [] as any[];
@@ -1452,11 +1473,15 @@ export class PostsService {
     }
 
     const state: State = status === 'draft' ? 'DRAFT' : 'QUEUE';
-    // AlchemyAI: not while it is being sent
-    if (!(await this._postRepository.startNewSchedule(orgId, [id]))) {
-      throw new ConflictException(
-        'This post is being published right now, try again in a few minutes'
+    // AlchemyAI
+    if (await this._platformPublications.isPlatform(orgId)) {
+      await this._platformPublications.change(
+        orgId,
+        { ids: [id], canRepublish: state === 'DRAFT' },
+        (repository) => repository.changeState(id, state),
+        () => [id]
       );
+      return { id, state };
     }
     await this._postRepository.changeState(id, state);
 
@@ -1477,26 +1502,32 @@ export class PostsService {
     id: string,
     date: string,
     action: 'schedule' | 'update' = 'schedule',
+    // AlchemyAI: what the caller read before deciding
     seen?: { state: State; publishDate: Date }
   ) {
     const getPostById = await this._postRepository.getPostById(id, orgId);
 
+    // AlchemyAI
+    if (await this._platformPublications.isPlatform(orgId)) {
+      const { state, publishDate } = seen || getPostById;
+      return this._platformPublications.change(
+        orgId,
+        { ids: [id], seen: { state, publishDate }, canRepublish: true },
+        (repository) =>
+          repository.changeDate(orgId, id, date, state === 'DRAFT', action),
+        () => [id]
+      );
+    }
+
     // schedule: Set status to QUEUE and change date (reschedule the post)
     // update: Just change the date without changing the status
-    // AlchemyAI: only if it is still the post that the caller saw
-    const newDate = await this._postRepository
-      .changeDate(orgId, id, date, getPostById.state === 'DRAFT', action, {
-        state: getPostById.state,
-        publishDate: getPostById.publishDate,
-        ...seen,
-      })
-      .catch((err) => {
-        throw err?.code === 'P2025'
-          ? new ConflictException(
-              'This post is being published or was changed meanwhile, load it again'
-            )
-          : err;
-      });
+    const newDate = await this._postRepository.changeDate(
+      orgId,
+      id,
+      date,
+      getPostById.state === 'DRAFT',
+      action
+    );
 
     if (action === 'schedule') {
       try {

@@ -108,21 +108,16 @@ export class MediaRepository {
     });
   }
 
-  getMediaById(id: string) {
+  getMediaById(id: string, org?: string) {
     return this._media.model.media.findUnique({
       where: {
         id,
+        organizationId: org, // AlchemyAI: scoped when it is published
       },
     });
   }
 
   // AlchemyAI
-  getOwnMediaById(org: string, id: string) {
-    return this._media.model.media.findFirst({
-      where: { id, organizationId: org },
-    });
-  }
-
   countMediaOfOtherOrganizations(org: string, ids: string[]) {
     return this._media.model.media.count({
       where: { id: { in: ids }, organizationId: { not: org } },
