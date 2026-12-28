@@ -116,6 +116,19 @@ export class MediaRepository {
     });
   }
 
+  // AlchemyAI
+  getOwnMediaById(org: string, id: string) {
+    return this._media.model.media.findFirst({
+      where: { id, organizationId: org },
+    });
+  }
+
+  countMediaOfOtherOrganizations(org: string, ids: string[]) {
+    return this._media.model.media.count({
+      where: { id: { in: ids }, organizationId: { not: org } },
+    });
+  }
+
   // Only the record is soft deleted, the stored file stays. AlchemyAI: a media
   // by reference (isReference) depends on it, its file belongs to another app
   deleteMedia(org: string, id: string) {

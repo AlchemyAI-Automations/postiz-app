@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   NotFoundException,
   ValidationPipe,
@@ -411,11 +412,13 @@ export class PostsService {
     return [];
   }
 
-  async getStatistics(orgId: string, id: string) {
+  // AlchemyAI: `onlyOwn` leaves out the short links of other organizations
+  async getStatistics(orgId: string, id: string, onlyOwn = false) {
     const getPost = await this.getPostsRecursively(id, true, orgId, true);
     const content = getPost.map((p) => p.content);
     const shortLinksTracking = await this._shortLinkService.getStatistics(
-      content
+      content,
+      onlyOwn ? orgId : undefined
     );
 
     return {
@@ -442,7 +445,7 @@ export class PostsService {
             post.integration.id
           );
 
-          if (!integration) {
+          if (!integration || integration.deletedAt) {
             throw new BadRequestException(
               `Integration with id ${post.integration.id} not found`
             );
@@ -520,7 +523,14 @@ export class PostsService {
     );
   }
 
-  async updateMedia(id: string, imagesList: any[], convertToJPEG = false) {
+  // AlchemyAI: only the media of the organization of the post, whatever id the
+  // post carries
+  async updateMedia(
+    id: string,
+    imagesList: any[],
+    convertToJPEG: boolean,
+    orgId: string
+  ) {
     try {
       let imageUpdateNeeded = false;
       const getImageList = await Promise.all(
@@ -533,12 +543,15 @@ export class PostsService {
 
               if (!p.path) {
                 imageUpdateNeeded = true;
-                return this._mediaService.getMediaById(p.id);
+                return this._mediaService.getOwnMediaById(orgId, p.id);
               }
 
               // the normalizer may have replaced the file after the post was
               // composed; a record still processing publishes the original
-              const fresh = await this._mediaService.getMediaById(p.id);
+              const fresh = await this._mediaService.getOwnMediaById(
+                orgId,
+                p.id
+              );
               if (fresh?.status === 'ready' && fresh.path !== p.path) {
                 imageUpdateNeeded = true;
                 return { ...p, name: fresh.name, path: fresh.path };
@@ -548,7 +561,7 @@ export class PostsService {
             })
           )
         )
-          .filter((m) => this.isAllowedMediaPath(m?.path))
+          .filter((m) => m && this.isAllowedMediaPath(m?.path))
           .map((m) => {
             return {
               ...m,
@@ -762,7 +775,8 @@ export class PostsService {
           image: await this.updateMedia(
             post.id,
             JSON.parse(post.image || '[]'),
-            convertToJPEG
+            convertToJPEG,
+            post.organizationId
           ),
         }))
       ),
@@ -947,8 +961,8 @@ export class PostsService {
     return this._postRepository.countPostsFromDay(orgId, date);
   }
 
-  getPostByForWebhookId(id: string, integrationId: string) {
-    return this._postRepository.getPostByForWebhookId(id, integrationId);
+  getPostByForWebhookId(id: string, integrationId: string, orgId: string) {
+    return this._postRepository.getPostByForWebhookId(id, integrationId, orgId);
   }
 
   async startWorkflow(
@@ -1037,7 +1051,7 @@ export class PostsService {
           post?.integration?.id
         );
 
-        if (!integration) {
+        if (!integration || integration.deletedAt) {
           throw new BadRequestException(
             `Integration with id ${post?.integration?.id} not found`
           );
@@ -1155,6 +1169,30 @@ export class PostsService {
         ))
       ) {
         throw new NotFoundException('Post not found');
+      }
+      // AlchemyAI: nor the media, the file of a media id is what is published
+      const mediaIds = (post.value || [])
+        .flatMap((p) => p.image || [])
+        .map((media) => media?.id)
+        .filter(Boolean);
+      if (
+        mediaIds.length &&
+        (await this._mediaService.countMediaOfOtherOrganizations(
+          orgId,
+          mediaIds
+        ))
+      ) {
+        throw new NotFoundException('Media not found');
+      }
+      // AlchemyAI: a post that is being sent right now cannot start over
+      if (
+        body.type !== 'update' &&
+        postIds.length &&
+        !(await this._postRepository.startNewSchedule(orgId, postIds))
+      ) {
+        throw new ConflictException(
+          'This post is being published right now, try again in a few minutes'
+        );
       }
       const provider = this._integrationManager.getSocialIntegration(
         (post.settings as any)?.__type
@@ -1414,6 +1452,12 @@ export class PostsService {
     }
 
     const state: State = status === 'draft' ? 'DRAFT' : 'QUEUE';
+    // AlchemyAI: not while it is being sent
+    if (!(await this._postRepository.startNewSchedule(orgId, [id]))) {
+      throw new ConflictException(
+        'This post is being published right now, try again in a few minutes'
+      );
+    }
     await this._postRepository.changeState(id, state);
 
     try {
@@ -1432,19 +1476,27 @@ export class PostsService {
     orgId: string,
     id: string,
     date: string,
-    action: 'schedule' | 'update' = 'schedule'
+    action: 'schedule' | 'update' = 'schedule',
+    seen?: { state: State; publishDate: Date }
   ) {
     const getPostById = await this._postRepository.getPostById(id, orgId);
 
     // schedule: Set status to QUEUE and change date (reschedule the post)
     // update: Just change the date without changing the status
-    const newDate = await this._postRepository.changeDate(
-      orgId,
-      id,
-      date,
-      getPostById.state === 'DRAFT',
-      action
-    );
+    // AlchemyAI: only if it is still the post that the caller saw
+    const newDate = await this._postRepository
+      .changeDate(orgId, id, date, getPostById.state === 'DRAFT', action, {
+        state: getPostById.state,
+        publishDate: getPostById.publishDate,
+        ...seen,
+      })
+      .catch((err) => {
+        throw err?.code === 'P2025'
+          ? new ConflictException(
+              'This post is being published or was changed meanwhile, load it again'
+            )
+          : err;
+      });
 
     if (action === 'schedule') {
       try {

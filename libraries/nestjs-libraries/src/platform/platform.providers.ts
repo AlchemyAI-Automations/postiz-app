@@ -2,6 +2,7 @@ import { PlatformOrganizationsRepository } from '@gitroom/nestjs-libraries/platf
 import { PlatformOrganizationsService } from '@gitroom/nestjs-libraries/platform/platform.organizations.service';
 import { PlatformPostsRepository } from '@gitroom/nestjs-libraries/platform/platform.posts.repository';
 import { PlatformPostsService } from '@gitroom/nestjs-libraries/platform/platform.posts.service';
+import { PlatformPublishingService } from '@gitroom/nestjs-libraries/platform/platform.publishing.service';
 import { PlatformEventsService } from '@gitroom/nestjs-libraries/platform/platform.events.service';
 import { PlatformNetworksService } from '@gitroom/nestjs-libraries/platform/platform.networks.service';
 import { PlatformConnectSession } from '@gitroom/nestjs-libraries/platform/platform.connect.session';
@@ -12,6 +13,7 @@ export const platformProviders = [
   PlatformOrganizationsService,
   PlatformPostsRepository,
   PlatformPostsService,
+  PlatformPublishingService,
   PlatformEventsService,
   PlatformNetworksService,
   PlatformConnectSession,

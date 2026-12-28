@@ -17,7 +17,6 @@ import { RefreshIntegrationService } from '@gitroom/nestjs-libraries/integration
 import { timer } from '@gitroom/helpers/utils/timer';
 import { IntegrationService } from '@gitroom/nestjs-libraries/database/prisma/integrations/integration.service';
 import { WebhooksService } from '@gitroom/nestjs-libraries/database/prisma/webhooks/webhooks.service';
-import { getSsrfSafeDispatcher } from '@gitroom/nestjs-libraries/dtos/webhooks/ssrf.safe.dispatcher';
 import { TypedSearchAttributes } from '@temporalio/common';
 import {
   organizationId,
@@ -34,8 +33,9 @@ import {
   PublishedWithError,
   RefreshToken,
 } from '@gitroom/nestjs-libraries/integrations/social.abstract';
-import { PlatformEventsService } from '@gitroom/nestjs-libraries/platform/platform.events.service';
-import { PlatformOrganizationsService } from '@gitroom/nestjs-libraries/platform/platform.organizations.service';
+import { PlatformPublishingService } from '@gitroom/nestjs-libraries/platform/platform.publishing.service';
+import { isPendingChannel } from '@gitroom/nestjs-libraries/platform/platform.connecting';
+import { fetchPublicHttps } from '@gitroom/nestjs-libraries/platform/public.https.fetch';
 
 // Drops fields the workflow and downstream activities never read — biggest wins are `error` (grows per retry) and `childrenPost` (Prisma side-loads it on every recursive row).
 function slimPost(post: any) {
@@ -108,8 +108,7 @@ export class PostActivity {
     private _webhookService: WebhooksService,
     private _temporalService: TemporalService,
     private _subscriptionService: SubscriptionService,
-    private _platformEvents: PlatformEventsService,
-    private _platformOrganizations: PlatformOrganizationsService
+    private _platformPublishing: PlatformPublishingService
   ) {}
 
   @ActivityMethod()
@@ -161,7 +160,6 @@ export class PostActivity {
   @ActivityMethod()
   async updatePost(id: string, postId: string, releaseURL: string) {
     await this._postService.updatePost(id, postId, releaseURL);
-    await this._platformEvents.postChanged(id); // AlchemyAI
   }
 
   @ActivityMethod()
@@ -224,8 +222,6 @@ export class PostActivity {
     integration: Integration,
     posts: Post[]
   ) {
-    // AlchemyAI: nothing goes out for a paused organization
-    await this._platformOrganizations.assertCanPublish(integration);
     integration = await this._integrationService.decryptTokens(integration);
 
     // kept only for in-flight postWorkflowV108 runs, which set a
@@ -243,12 +239,7 @@ export class PostActivity {
           posts
         );
 
-        return getIntegration.comment(
-          integration.internalId,
-          postId,
-          lastPostId,
-          integration.token,
-          await Promise.all(
+        const comments = await Promise.all(
             (newPosts || []).map(async (p) => ({
               id: p.id,
               message: stripHtmlValidation(
@@ -263,11 +254,22 @@ export class PostActivity {
               media: await this._postService.updateMedia(
                 p.id,
                 JSON.parse(p.image || '[]'),
-                getIntegration?.convertToJPEG || false
+                getIntegration?.convertToJPEG || false,
+                integration.organizationId
               ),
             }))
-          ),
-          integration
+        );
+
+        // AlchemyAI: the last check, right before it goes out
+        return this._platformPublishing.follow(integration, () =>
+          getIntegration.comment(
+            integration.internalId,
+            postId,
+            lastPostId,
+            integration.token,
+            comments,
+            integration
+          )
         );
       })
     );
@@ -392,9 +394,6 @@ export class PostActivity {
     posts: Post[],
     allowPending: boolean
   ) {
-    // AlchemyAI: nothing goes out for a paused organization
-    await this._platformOrganizations.assertCanPublish(integration);
-
     // The channel still holds the account id of the login step: no page was
     // selected, so the platform would reject the post. Thrown as BadBody so
     // every workflow version - frozen once on main - fails the post with this
@@ -406,7 +405,8 @@ export class PostActivity {
     if (
       getIntegration?.pageRequiredToPost &&
       !!integration.rootInternalId &&
-      integration.internalId === integration.rootInternalId &&
+      (integration.internalId === integration.rootInternalId ||
+        isPendingChannel(integration.internalId)) && // AlchemyAI
       !getIntegration.isPageId?.(integration.internalId)
     ) {
       throw new BadBody(
@@ -477,26 +477,33 @@ export class PostActivity {
         media: await this._postService.updateMedia(
           p.id,
           JSON.parse(p.image || '[]'),
-          getIntegration?.convertToJPEG || false
+          getIntegration?.convertToJPEG || false,
+          integration.organizationId
         ),
       }))
     );
 
-    setHeartbeatDetails(`${integration.providerIdentifier}: publish`);
-    const postNow =
-      allowPending && getIntegration.postPending
-        ? await getIntegration.postPending(
-            integration.internalId,
-            integration.token,
-            mappedPosts,
-            integration
-          )
-        : await getIntegration.post(
-            integration.internalId,
-            integration.token,
-            mappedPosts,
-            integration
-          );
+    // AlchemyAI: the last check, right before it goes out
+    const postNow = await this._platformPublishing.publish(
+      integration,
+      () => {
+        setHeartbeatDetails(`${integration.providerIdentifier}: publish`);
+        return allowPending && getIntegration.postPending
+          ? getIntegration.postPending(
+              integration.internalId,
+              integration.token,
+              mappedPosts,
+              integration
+            )
+          : getIntegration.post(
+              integration.internalId,
+              integration.token,
+              mappedPosts,
+              integration
+            );
+      },
+      posts[0]
+    );
 
     // The post is already published at this point: the streak is best-effort,
     // failing the activity here would retry it and publish again.
@@ -546,7 +553,10 @@ export class PostActivity {
     return withHeartbeat(() =>
       this.handleDisconnect(integration, () =>
         this.refreshAndRepeat(integration, (current) =>
-          getIntegration.finalizePost(current.token, pendingData, current)
+          // AlchemyAI: this is where most networks really publish
+          this._platformPublishing.publish(current, () =>
+            getIntegration.finalizePost(current.token, pendingData, current)
+          )
         )
       )
     );
@@ -583,7 +593,6 @@ export class PostActivity {
   @ActivityMethod()
   async changeState(id: string, state: State, err?: any, body?: any) {
     await this._postService.changeState(id, state, err, body);
-    await this._platformEvents.postChanged(id); // AlchemyAI
   }
 
   @ActivityMethod()
@@ -604,8 +613,9 @@ export class PostActivity {
       const webhooks = (await this._webhookService.getWebhooks(orgId)).filter(
         (f) => {
           return (
-            f.integrations.length === 0 ||
-            f.integrations.some((i) => i.integration.id === integrationId)
+            !f.isInconsistent && // AlchemyAI
+            (f.integrations.length === 0 ||
+              f.integrations.some((i) => i.integration.id === integrationId))
           );
         }
       );
@@ -616,22 +626,22 @@ export class PostActivity {
 
       const post = await this._postService.getPostByForWebhookId(
         postId,
-        integrationId
+        integrationId,
+        orgId
       );
       await Promise.all(
         webhooks.map(async (webhook) => {
           try {
             // webhook.url is validated at save time, but DNS can change
             // between then and now - pin resolution like every other
-            // user-influenced outbound request.
-            await fetch(webhook.url, {
+            // user-influenced outbound request. AlchemyAI: in every redirect too
+            await fetchPublicHttps(webhook.url, {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
               },
               body: JSON.stringify(post),
-              // @ts-ignore — undici option, not in lib.dom fetch types
-              dispatcher: getSsrfSafeDispatcher(),
+              signal: AbortSignal.timeout(30000),
             });
           } catch (e) {
             /**empty**/
@@ -650,10 +660,6 @@ export class PostActivity {
     totalRuns: number;
     currentRun: number;
   }) {
-    // AlchemyAI: a plug publishes too, this run is skipped
-    if (await this._platformOrganizations.isPlugPaused({ plugId: data.plugId })) {
-      return false;
-    }
     return this._integrationService.processPlugs(data);
   }
 
@@ -668,7 +674,7 @@ export class PostActivity {
     information: any;
   }) {
     // AlchemyAI: a plug publishes too
-    if (await this._platformOrganizations.isPlugPaused({ orgId: data.orgId })) {
+    if (await this._platformPublishing.isPaused(data.orgId)) {
       return;
     }
     await this._integrationService.processInternalPlug(data);

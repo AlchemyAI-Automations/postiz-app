@@ -6,12 +6,14 @@ import {
 } from '@gitroom/nestjs-libraries/platform/platform.organizations.repository';
 import { IntegrationService } from '@gitroom/nestjs-libraries/database/prisma/integrations/integration.service';
 import { AutopostService } from '@gitroom/nestjs-libraries/database/prisma/autopost/autopost.service';
-import { BadBody } from '@gitroom/nestjs-libraries/integrations/social.abstract';
 import {
   CreatePlatformOrganizationDto,
   ListPlatformOrganizationsDto,
 } from '@gitroom/nestjs-libraries/dtos/platform/platform.organizations.dto';
-import { ORGANIZATION_PAUSED_MESSAGE } from '@gitroom/nestjs-libraries/platform/platform.post.error';
+import {
+  organizationNotFound,
+  organizationPaused,
+} from '@gitroom/nestjs-libraries/platform/platform.connecting';
 
 // The organizations that Creatia creates, one per client. They have no users:
 // nothing that connects or publishes asks for one, and nobody signs in to
@@ -95,7 +97,7 @@ export class PlatformOrganizationsService {
   private async load(id: string) {
     const row = await this._repository.get(id);
     if (!row || row.organization.deletedAt) {
-      throw new HttpException({ msg: 'Organization not found' }, 404);
+      throw organizationNotFound();
     }
     return row;
   }
@@ -110,24 +112,19 @@ export class PlatformOrganizationsService {
   }
 
   async pause(id: string) {
-    const row = await this.load(id);
-    if (row.pausedAt) {
-      return this.describe(row);
-    }
-
-    const paused = await this._repository.update(id, { pausedAt: new Date() });
+    await this.load(id);
+    const paused = await this._repository.pause(id);
     await this._integrationService.changeActiveCron(id);
     return this.describe(paused);
   }
 
   async resume(id: string) {
-    const row = await this.load(id);
-    if (!row.pausedAt) {
-      return this.describe(row);
-    }
-
-    const resumed = await this._repository.update(id, { pausedAt: null });
-    for (const autopost of await this._autopostService.getAutoposts(id)) {
+    const { pausedAt } = await this.load(id);
+    const resumed = await this._repository.resume(id);
+    // the pause ended their workflows
+    for (const autopost of pausedAt
+      ? await this._autopostService.getAutoposts(id)
+      : []) {
       if (autopost.active) {
         await this._autopostService.processCron(true, id, autopost.id);
       }
@@ -136,13 +133,14 @@ export class PlatformOrganizationsService {
   }
 
   async delete(id: string) {
-    const { organization } = await this.load(id);
-    if (!(await this._repository.deleteWithoutChannels(id))) {
+    await this.load(id);
+    const channels = await this._repository.deleteWithoutChannels(id);
+    if (channels) {
       throw new HttpException(
         {
           msg: 'The organization still has channels, delete them first',
           code: 'organization_has_channels',
-          channels: organization._count.Integration,
+          channels,
         },
         409
       );
@@ -152,48 +150,16 @@ export class PlatformOrganizationsService {
     return { id, deleted: true };
   }
 
-  private async isPaused(organizationId: string) {
-    return !!(await this._repository.getState(organizationId))?.platform
-      ?.pausedAt;
-  }
-
-  async assertCanConnect(organizationId: string) {
-    const state = await this._repository.getState(organizationId);
+  // An early answer for the person. What decides is the transaction that
+  // writes the channel (platform.connecting.ts)
+  async assertCanConnect(id: string) {
+    const state = await this._repository.getState(id);
     if (!state || state.deletedAt) {
-      throw new HttpException({ msg: 'Organization not found' }, 404);
+      throw organizationNotFound();
     }
-
     if (state.platform?.pausedAt) {
-      throw new HttpException(
-        {
-          msg: 'This organization is paused, resume it before connecting channels',
-          code: 'organization_paused',
-        },
-        409
-      );
+      throw organizationPaused();
     }
-  }
-
-  // Called by the publishing activities. BadBody is what every version of the
-  // post workflow - frozen once on main - takes as a final answer: the post
-  // ends in ERROR with this message and is never retried or published late.
-  async assertCanPublish(integration: {
-    organizationId: string;
-    providerIdentifier: string;
-  }) {
-    if (await this.isPaused(integration.organizationId)) {
-      throw new BadBody(
-        integration.providerIdentifier,
-        '{}',
-        '{}',
-        ORGANIZATION_PAUSED_MESSAGE
-      );
-    }
-  }
-
-  isPlugPaused(plug: { plugId: string } | { orgId: string }) {
-    return 'plugId' in plug
-      ? this._repository.isPausedByPlug(plug.plugId)
-      : this.isPaused(plug.orgId);
+    return { isPlatform: !!state.platform };
   }
 }

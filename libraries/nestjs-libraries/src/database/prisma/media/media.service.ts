@@ -115,6 +115,15 @@ export class MediaService {
     return this._mediaRepository.getMediaById(id);
   }
 
+  // AlchemyAI
+  getOwnMediaById(org: string, id: string) {
+    return this._mediaRepository.getOwnMediaById(org, id);
+  }
+
+  countMediaOfOtherOrganizations(org: string, ids: string[]) {
+    return this._mediaRepository.countMediaOfOtherOrganizations(org, ids);
+  }
+
   async generateImage(
     prompt: string,
     org: Organization,

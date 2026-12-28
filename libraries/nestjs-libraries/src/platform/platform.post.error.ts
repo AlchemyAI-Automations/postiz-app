@@ -3,9 +3,16 @@ import { redactSecrets } from '@gitroom/nestjs-libraries/integrations/social.abs
 export const ORGANIZATION_PAUSED_MESSAGE =
   'This organization is paused, the post was not published';
 
+export const CHANNEL_DELETED_MESSAGE =
+  'The channel of this post was deleted, the post was not published';
+
+export const UNCONFIRMED_MESSAGE =
+  'We could not confirm whether this post was published, check the account before publishing it again';
+
 export type PostErrorCode =
   | 'channel_reconnect_needed'
   | 'channel_disabled'
+  | 'channel_deleted'
   | 'organization_paused'
   | 'rejected'
   | 'unconfirmed'
@@ -25,6 +32,18 @@ const internalErrors: Record<string, [PostErrorCode, string]> = {
     'already_published',
     'The post was not in the queue anymore when its time came',
   ],
+  // written by a resume, for what expired during the pause
+  [ORGANIZATION_PAUSED_MESSAGE]: [
+    'organization_paused',
+    ORGANIZATION_PAUSED_MESSAGE,
+  ],
+};
+
+// The texts of our own checks, which travel as a rejection of the network
+const ownMessages: Record<string, PostErrorCode> = {
+  [ORGANIZATION_PAUSED_MESSAGE]: 'organization_paused',
+  [CHANNEL_DELETED_MESSAGE]: 'channel_deleted',
+  [UNCONFIRMED_MESSAGE]: 'unconfirmed',
 };
 
 const unconfirmedErrors = [
@@ -56,9 +75,7 @@ export function describePostError(
       error: redactForClient(curated),
       errorCode: unconfirmedErrors.includes(raw)
         ? 'unconfirmed'
-        : curated === ORGANIZATION_PAUSED_MESSAGE
-        ? 'organization_paused'
-        : 'rejected',
+        : ownMessages[curated] || 'rejected',
     };
   }
 

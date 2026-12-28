@@ -1,6 +1,12 @@
 import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
-import { PrismaRepository } from '@gitroom/nestjs-libraries/database/prisma/prisma.service';
+import {
+  PrismaRepository,
+  PrismaTransaction,
+} from '@gitroom/nestjs-libraries/database/prisma/prisma.service';
+import { lockOrganization } from '@gitroom/nestjs-libraries/platform/platform.connecting';
+import { ORGANIZATION_PAUSED_MESSAGE } from '@gitroom/nestjs-libraries/platform/platform.post.error';
+import { recordPostsFailed } from '@gitroom/nestjs-libraries/platform/platform.transition';
 
 const platformOrganizationSelect = {
   externalId: true,
@@ -24,7 +30,8 @@ export type PlatformOrganizationRow = Prisma.PlatformOrganizationGetPayload<{
 export class PlatformOrganizationsRepository {
   constructor(
     private _platform: PrismaRepository<'platformOrganization'>,
-    private _organization: PrismaRepository<'organization'>
+    private _organization: PrismaRepository<'organization'>,
+    private _transaction: PrismaTransaction
   ) {}
 
   create(externalId: string, name: string) {
@@ -98,36 +105,88 @@ export class PlatformOrganizationsRepository {
 
   update(
     organizationId: string,
-    data: { name?: string; pausedAt?: Date | null; deletedAt?: null }
+    organization: { name: string; deletedAt?: null }
   ) {
-    const { pausedAt, ...organization } = data;
-
     return this._platform.model.platformOrganization.update({
       where: { organizationId },
       select: platformOrganizationSelect,
-      data: {
-        ...(pausedAt !== undefined ? { pausedAt } : {}),
-        ...(Object.keys(organization).length
-          ? { organization: { update: organization } }
-          : {}),
-      },
+      data: { organization: { update: organization } },
     });
   }
 
-  // One statement, so a channel that is connected meanwhile is never left
-  // inside a deleted organization
-  async deleteWithoutChannels(organizationId: string) {
-    const { count } = await this._organization.model.organization.updateMany({
-      where: {
-        id: organizationId,
-        deletedAt: null,
-        platform: { isNot: null },
-        Integration: { none: { deletedAt: null } },
-      },
-      data: { deletedAt: new Date() },
+  pause(organizationId: string) {
+    return this._transaction.model.$transaction(async (tx) => {
+      await lockOrganization(tx, organizationId);
+      // a second pause does not move the start of the first one
+      await tx.platformOrganization.updateMany({
+        where: { organizationId, pausedAt: null },
+        data: { pausedAt: new Date() },
+      });
+      return tx.platformOrganization.findUniqueOrThrow({
+        where: { organizationId },
+        select: platformOrganizationSelect,
+      });
     });
+  }
 
-    return count === 1;
+  // What expired during the pause fails here, in the same transaction, and not
+  // when its workflow gets to it: with the worker down for a while, that would
+  // be after the resume, and it would go out late. The dates of the pause stay
+  // for the posts that repeat, whose next times are not rows.
+  resume(organizationId: string) {
+    return this._transaction.model.$transaction(async (tx) => {
+      await lockOrganization(tx, organizationId);
+      const { pausedAt } = await tx.platformOrganization.findUniqueOrThrow({
+        where: { organizationId },
+        select: { pausedAt: true },
+      });
+      if (pausedAt) {
+        const now = new Date();
+        const missed = await tx.post.updateManyAndReturn({
+          where: {
+            organizationId,
+            state: 'QUEUE',
+            deletedAt: null,
+            parentPostId: null,
+            publishRunId: null,
+            publishDate: { lte: now },
+          },
+          data: { state: 'ERROR', error: ORGANIZATION_PAUSED_MESSAGE },
+          select: { id: true },
+        });
+        await recordPostsFailed(
+          tx,
+          missed.map(({ id }) => id)
+        );
+        await tx.platformOrganization.update({
+          where: { organizationId },
+          data: { pausedAt: null, lastPausedAt: pausedAt, resumedAt: now },
+        });
+      }
+      return tx.platformOrganization.findUniqueOrThrow({
+        where: { organizationId },
+        select: platformOrganizationSelect,
+      });
+    });
+  }
+
+  // A channel that is being connected holds the row of the organization until
+  // it is written: it is counted here, or its connection finds a deleted
+  // organization
+  deleteWithoutChannels(organizationId: string) {
+    return this._transaction.model.$transaction(async (tx) => {
+      await lockOrganization(tx, organizationId);
+      const channels = await tx.integration.count({
+        where: { organizationId, deletedAt: null },
+      });
+      if (!channels) {
+        await tx.organization.update({
+          where: { id: organizationId },
+          data: { deletedAt: new Date() },
+        });
+      }
+      return channels;
+    });
   }
 
   getState(organizationId: string) {
@@ -138,15 +197,5 @@ export class PlatformOrganizationsRepository {
         platform: { select: { pausedAt: true } },
       },
     });
-  }
-
-  async isPausedByPlug(plugId: string) {
-    return !!(await this._platform.model.platformOrganization.findFirst({
-      where: {
-        pausedAt: { not: null },
-        organization: { plugs: { some: { id: plugId } } },
-      },
-      select: { organizationId: true },
-    }));
   }
 }
