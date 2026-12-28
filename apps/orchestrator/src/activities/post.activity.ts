@@ -34,6 +34,8 @@ import {
   PublishedWithError,
   RefreshToken,
 } from '@gitroom/nestjs-libraries/integrations/social.abstract';
+import { PlatformEventsService } from '@gitroom/nestjs-libraries/platform/platform.events.service';
+import { PlatformOrganizationsService } from '@gitroom/nestjs-libraries/platform/platform.organizations.service';
 
 // Drops fields the workflow and downstream activities never read — biggest wins are `error` (grows per retry) and `childrenPost` (Prisma side-loads it on every recursive row).
 function slimPost(post: any) {
@@ -105,7 +107,9 @@ export class PostActivity {
     private _refreshIntegrationService: RefreshIntegrationService,
     private _webhookService: WebhooksService,
     private _temporalService: TemporalService,
-    private _subscriptionService: SubscriptionService
+    private _subscriptionService: SubscriptionService,
+    private _platformEvents: PlatformEventsService,
+    private _platformOrganizations: PlatformOrganizationsService
   ) {}
 
   @ActivityMethod()
@@ -157,6 +161,7 @@ export class PostActivity {
   @ActivityMethod()
   async updatePost(id: string, postId: string, releaseURL: string) {
     await this._postService.updatePost(id, postId, releaseURL);
+    await this._platformEvents.postChanged(id); // AlchemyAI
   }
 
   @ActivityMethod()
@@ -219,6 +224,8 @@ export class PostActivity {
     integration: Integration,
     posts: Post[]
   ) {
+    // AlchemyAI: nothing goes out for a paused organization
+    await this._platformOrganizations.assertCanPublish(integration);
     integration = await this._integrationService.decryptTokens(integration);
 
     // kept only for in-flight postWorkflowV108 runs, which set a
@@ -385,6 +392,9 @@ export class PostActivity {
     posts: Post[],
     allowPending: boolean
   ) {
+    // AlchemyAI: nothing goes out for a paused organization
+    await this._platformOrganizations.assertCanPublish(integration);
+
     // The channel still holds the account id of the login step: no page was
     // selected, so the platform would reject the post. Thrown as BadBody so
     // every workflow version - frozen once on main - fails the post with this
@@ -573,6 +583,7 @@ export class PostActivity {
   @ActivityMethod()
   async changeState(id: string, state: State, err?: any, body?: any) {
     await this._postService.changeState(id, state, err, body);
+    await this._platformEvents.postChanged(id); // AlchemyAI
   }
 
   @ActivityMethod()
@@ -639,6 +650,10 @@ export class PostActivity {
     totalRuns: number;
     currentRun: number;
   }) {
+    // AlchemyAI: a plug publishes too, this run is skipped
+    if (await this._platformOrganizations.isPlugPaused({ plugId: data.plugId })) {
+      return false;
+    }
     return this._integrationService.processPlugs(data);
   }
 
@@ -652,6 +667,10 @@ export class PostActivity {
     delay: number;
     information: any;
   }) {
+    // AlchemyAI: a plug publishes too
+    if (await this._platformOrganizations.isPlugPaused({ orgId: data.orgId })) {
+      return;
+    }
     await this._integrationService.processInternalPlug(data);
   }
 
