@@ -200,7 +200,8 @@ export class PlatformConnectionsService {
         'channel_reconnect_needed'
       );
     }
-    return list;
+    // one without an id cannot be chosen
+    return list.filter((option) => option.id);
   }
 
   async options(org: Organization, id: string) {

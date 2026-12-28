@@ -40,7 +40,7 @@ import { resolve, sep } from 'path';
 import { OpenaiService } from '@gitroom/nestjs-libraries/openai/openai.service';
 dayjs.extend(utc);
 import * as Sentry from '@sentry/nestjs';
-import { PENDING } from '@gitroom/nestjs-libraries/platform/platform.connecting';
+import { PENDING } from '@gitroom/nestjs-libraries/database/prisma/integrations/integration.repository';
 import { TemporalService } from 'nestjs-temporal-core';
 import { TypedSearchAttributes } from '@temporalio/common';
 import {
@@ -449,12 +449,6 @@ export class PostsService {
           if (!integration || integration.deletedAt) {
             throw new BadRequestException(
               `Integration with id ${post.integration.id} not found`
-            );
-          }
-          // AlchemyAI
-          if (integration.internalId.startsWith(PENDING)) {
-            throw new BadRequestException(
-              'Choose the page or account of this channel before posting to it'
             );
           }
 
@@ -1150,6 +1144,15 @@ export class PostsService {
     return '';
   }
 
+  // AlchemyAI: a channel of Creatia has no account until its page is chosen
+  private assertHasPage(integration?: { internalId: string } | null) {
+    if (integration?.internalId.startsWith(PENDING)) {
+      throw new BadRequestException(
+        'Choose the page or account of this channel before posting to it'
+      );
+    }
+  }
+
   // AlchemyAI: the posts to update, the files and the covers of the settings
   // can't belong to another organization, an id that doesn't exist yet is a new
   // post (the editor makes one for every post)
@@ -1178,6 +1181,11 @@ export class PostsService {
       (await this._mediaService.countMediaOfOtherOrganizations(orgId, mediaIds))
     ) {
       throw new NotFoundException('Media not found');
+    }
+    for (const id of idsOf(posts.map((post) => post.integration))) {
+      this.assertHasPage(
+        await this._integrationService.getIntegrationById(orgId, id)
+      );
     }
   }
 
@@ -1451,6 +1459,9 @@ export class PostsService {
     }
 
     const state: State = status === 'draft' ? 'DRAFT' : 'QUEUE';
+    if (state === 'QUEUE') {
+      this.assertHasPage(getPostById.integration); // AlchemyAI
+    }
     await this._postRepository.changeState(id, state);
 
     try {

@@ -13,6 +13,9 @@ import {
   integrationEncryptedFields,
 } from '@gitroom/nestjs-libraries/services/encryption.service';
 
+// AlchemyAI: how the id of a channel of Creatia starts until its page is chosen
+export const PENDING = 'pending:';
+
 @Injectable()
 export class IntegrationRepository {
   private storage = UploadFactory.createStorage();
@@ -253,16 +256,7 @@ export class IntegrationRepository {
       if (!count) {
         return null;
       }
-
-      // AlchemyAI: they go with the page, upstream deletes them
-      await this._posts.model.post.updateMany({
-        where: {
-          integrationId: id,
-        },
-        data: {
-          integrationId: existing.id,
-        },
-      });
+      // AlchemyAI: upstream deletes its posts here, saveProviderPage refuses them
     }
 
     const { count } = await this._integration.model.integration.updateMany({
@@ -779,13 +773,19 @@ export class IntegrationRepository {
   // Without the tokens: nothing that lists the channels uses them, and a list
   // that never decrypts can never fail on a token (it is also read while a
   // payment webhook changes a subscription)
-  // AlchemyAI: nor the ones that nobody confirmed, unless it is to show them
-  getIntegrationsList(org: string, withUnconfirmed = false) {
+  // AlchemyAI: nor the ones that cannot take posts yet (nobody confirmed them,
+  // or their page was not chosen), unless it is to show them
+  getIntegrationsList(org: string, withUnfinished = false) {
     return this._integration.model.integration.findMany({
       where: {
         organizationId: org,
         deletedAt: null,
-        ...(withUnconfirmed ? {} : { platformUnconfirmed: null }),
+        ...(withUnfinished
+          ? {}
+          : {
+              platformUnconfirmed: null,
+              NOT: { internalId: { startsWith: PENDING } },
+            }),
       },
       omit: {
         token: true,

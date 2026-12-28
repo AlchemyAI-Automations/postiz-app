@@ -5,7 +5,10 @@ import {
   PrismaRepository,
   PrismaTransaction,
 } from '@gitroom/nestjs-libraries/database/prisma/prisma.service';
-import { IntegrationRepository } from '@gitroom/nestjs-libraries/database/prisma/integrations/integration.repository';
+import {
+  IntegrationRepository,
+  PENDING,
+} from '@gitroom/nestjs-libraries/database/prisma/integrations/integration.repository';
 import { EncryptionService } from '@gitroom/nestjs-libraries/services/encryption.service';
 import { NotEnoughScopes } from '@gitroom/nestjs-libraries/integrations/social.abstract';
 import { platformError } from '@gitroom/nestjs-libraries/platform/platform.error';
@@ -20,11 +23,6 @@ type Connection = {
   isWrongAccount?: boolean;
 };
 const connecting = new AsyncLocalStorage<Connection>();
-
-// A login of Facebook gives the same account id for Facebook and for Instagram:
-// until its page is chosen a channel has the id of its attempt, so two
-// connections at the same time are two channels
-export const PENDING = 'pending:';
 
 export const runPlatformConnection = <T>(
   connection: Connection,
@@ -79,6 +77,9 @@ export class PlatformConnecting {
     ) => Promise<Integration | null>
   ) {
     const { attempt, state } = platformConnection()!;
+    // A login of Facebook gives the same account id for Facebook and for
+    // Instagram: until its page is chosen a channel has the id of its attempt,
+    // so two connections at the same time are two channels
     const internalId = isBetweenSteps ? PENDING + attempt : account.internalId;
     const rootInternalId =
       account.rootInternalId ||

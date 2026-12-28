@@ -5,7 +5,10 @@ import {
   Inject,
   Injectable,
 } from '@nestjs/common';
-import { IntegrationRepository } from '@gitroom/nestjs-libraries/database/prisma/integrations/integration.repository';
+import {
+  IntegrationRepository,
+  PENDING,
+} from '@gitroom/nestjs-libraries/database/prisma/integrations/integration.repository';
 import { IntegrationManager } from '@gitroom/nestjs-libraries/integrations/integration.manager';
 import {
   AnalyticsData,
@@ -36,7 +39,6 @@ import {
 } from '@gitroom/nestjs-libraries/services/encryption.service';
 import {
   markWrongAccount,
-  PENDING,
   PlatformConnecting,
   platformConnection,
 } from '@gitroom/nestjs-libraries/platform/platform.connecting';
@@ -185,8 +187,8 @@ export class IntegrationService {
     return this._integrationRepository.updateOnCustomerName(org, id, name);
   }
 
-  getIntegrationsList(org: string, withUnconfirmed = false) {
-    return this._integrationRepository.getIntegrationsList(org, withUnconfirmed);
+  getIntegrationsList(org: string, withUnfinished = false) {
+    return this._integrationRepository.getIntegrationsList(org, withUnfinished);
   }
 
   getChannelHealth(org: string, includeDeleted = false) {
@@ -517,11 +519,30 @@ export class IntegrationService {
     );
 
     // AlchemyAI: an error of the network can come as a profile without an id
-    if (data.id && String(getIntegrationInformation.id) !== String(data.id)) {
+    const pageId = getIntegrationInformation?.id;
+    if (!pageId || (data.id && String(pageId) !== String(data.id))) {
       throw platformError(
         400,
         'The network did not give the chosen account, try again',
         'network_error'
+      );
+    }
+    // AlchemyAI: they were written for this channel, nobody asked to publish
+    // them on the other one
+    const existing =
+      await this._integrationRepository.getIntegrationByInternalId(
+        org,
+        String(pageId)
+      );
+    if (
+      existing &&
+      existing.id !== id &&
+      (await this._integrationRepository.getPostsForChannel(org, id)).length
+    ) {
+      throw platformError(
+        409,
+        'This page is already another channel, and this one has posts: delete them first',
+        'channel_has_posts'
       );
     }
 
