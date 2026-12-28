@@ -73,8 +73,6 @@ export class PostsRepository {
         state: 'QUEUE',
         deletedAt: null,
         parentPostId: null,
-        // AlchemyAI: the ones of Creatia go out by PlatformPublicationsService
-        organization: { platform: { is: null } },
       },
       select: {
         id: true,
@@ -171,7 +169,7 @@ export class PostsRepository {
   // the 'Unknown Error' placeholder instead). Internal debug strings (e.g.
   // 'Refresh channel needed') and unmapped failures come out as null, except
   // the two unconfirmed-post strings, which get the notification's text.
-  // AlchemyAI: not private, the platform API and its events show the same text
+  // AlchemyAI: not private, the platform API shows the same text
   curatedError(
     error?: string | null,
     integration?: { providerIdentifier: string; name: string }
@@ -1203,7 +1201,7 @@ export class PostsRepository {
     return this._tags.model.tags.update({
       where: {
         id,
-        orgId, // AlchemyAI: scoped, upstream edits the tag of any organization
+        orgId, // AlchemyAI
       },
       data: {
         name: body.name,
@@ -1260,19 +1258,14 @@ export class PostsRepository {
     });
   }
 
-  // AlchemyAI: scoped to the organization and to what is published. The id is
-  // the one that the network gave, and a client can have a network that answers
-  // with the id of somebody else's draft
+  // AlchemyAI: `own`. The id is the one that the network gave, and a site of a
+  // client can answer with the id of the draft of somebody else
   async getPostByForWebhookId(
     postId: string,
     integrationId: string,
     organizationId: string
   ) {
-    const scope = {
-      organizationId,
-      integrationId,
-      state: 'PUBLISHED' as const,
-    };
+    const own = { organizationId, integrationId, state: State.PUBLISHED };
     const select = {
       id: true,
       content: true,
@@ -1292,7 +1285,7 @@ export class PostsRepository {
 
     const posts = await this._post.model.post.findMany({
       where: {
-        ...scope,
+        ...own,
         id: postId,
         deletedAt: null,
         parentPostId: null,
@@ -1308,7 +1301,7 @@ export class PostsRepository {
     // already stored on the row as releaseId before the webhook is sent.
     return this._post.model.post.findMany({
       where: {
-        ...scope,
+        ...own,
         releaseId: postId,
         deletedAt: null,
         parentPostId: null,

@@ -1,160 +1,79 @@
 import {
   Body,
-  Controller,
   Delete,
   Get,
   HttpCode,
   Param,
   Post,
   Put,
-  UseFilters,
+  Req,
 } from '@nestjs/common';
-import { ApiTags } from '@nestjs/swagger';
+import { Request } from 'express';
 import { Organization } from '@prisma/client';
 import { GetOrgFromRequest } from '@gitroom/nestjs-libraries/user/org.from.request';
 import { OrganizationService } from '@gitroom/nestjs-libraries/database/prisma/organizations/organization.service';
-import { CheckPolicies } from '@gitroom/backend/services/auth/permissions/permissions.ability';
+import { AutopostService } from '@gitroom/nestjs-libraries/database/prisma/autopost/autopost.service';
+import { PlatformController } from '@gitroom/backend/public-api/platform/platform.controller';
 import {
-  AuthorizationActions,
-  Sections,
-} from '@gitroom/backend/services/auth/permissions/permission.exception.class';
-import {
-  PlatformExceptionFilter,
-  PlatformNotFoundFilter,
-} from '@gitroom/backend/public-api/platform/platform.exception.filter';
-import { PlatformContentService } from '@gitroom/backend/public-api/platform/platform.content.service';
+  contentKinds,
+  PlatformContentService,
+} from '@gitroom/backend/public-api/platform/platform.content.service';
 import { ShortlinkPreferenceDto } from '@gitroom/nestjs-libraries/dtos/settings/shortlink-preference.dto';
-import { CreateTagDto } from '@gitroom/nestjs-libraries/dtos/posts/create.tag.dto';
-import { SetsDto } from '@gitroom/nestjs-libraries/dtos/sets/sets.dto';
-import { SignatureDto } from '@gitroom/nestjs-libraries/dtos/signature/signature.dto';
-import { AutopostDto } from '@gitroom/nestjs-libraries/dtos/autopost/autopost.dto';
-import {
-  OnlyURL,
-  WebhooksDto,
-} from '@gitroom/nestjs-libraries/dtos/webhooks/webhooks.dto';
-import { ActivateDto } from '@gitroom/nestjs-libraries/dtos/platform/platform.channels.dto';
+import { OnlyURL } from '@gitroom/nestjs-libraries/dtos/webhooks/webhooks.dto';
+import { ActivateDto } from '@gitroom/nestjs-libraries/dtos/platform/platform.dto';
 
-// AlchemyAI: what an organization keeps besides its posts. See
-// alchemyai/PLATFORM_API.md
-@ApiTags('Public API')
-@Controller('/public/v1')
-@UseFilters(PlatformExceptionFilter, PlatformNotFoundFilter)
+// /tags, /sets, /signatures, /autoposts and /webhooks work the same
+const lists = contentKinds.map((kind) => `/${kind}`);
+const items = contentKinds.map((kind) => `/${kind}/:id`);
+const kindOf = ({ path }: Request) =>
+  contentKinds.find((kind) => path.split('/')[3] === kind)!;
+
+@PlatformController()
 export class PlatformContentController {
   constructor(
     private _content: PlatformContentService,
+    private _autopostService: AutopostService,
     private _organizationService: OrganizationService
   ) {}
 
-  @Get('/tags')
-  async tags(@GetOrgFromRequest() org: Organization) {
-    return { tags: await this._content.tags(org.id) };
+  @Get(lists)
+  async list(@GetOrgFromRequest() org: Organization, @Req() request: Request) {
+    const kind = kindOf(request);
+    return { [kind]: await this._content.list(org.id, kind) };
   }
 
-  @Post('/tags')
-  createTag(@GetOrgFromRequest() org: Organization, @Body() body: CreateTagDto) {
-    return this._content.createTag(org.id, body);
-  }
-
-  @Put('/tags/:id')
-  editTag(
+  @Post(lists)
+  create(
     @GetOrgFromRequest() org: Organization,
+    @Req() request: Request,
+    @Body() body: unknown
+  ) {
+    return this._content.save(org.id, kindOf(request), body);
+  }
+
+  @Put(items)
+  update(
+    @GetOrgFromRequest() org: Organization,
+    @Req() request: Request,
     @Param('id') id: string,
-    @Body() body: CreateTagDto
+    @Body() body: unknown
   ) {
-    return this._content.editTag(org.id, id, body);
+    return this._content.save(org.id, kindOf(request), body, id);
   }
 
-  @Delete('/tags/:id')
-  deleteTag(@GetOrgFromRequest() org: Organization, @Param('id') id: string) {
-    return this._content.deleteTag(org.id, id);
-  }
-
-  @Get('/sets')
-  async sets(@GetOrgFromRequest() org: Organization) {
-    return { sets: await this._content.sets(org.id) };
-  }
-
-  @Post('/sets')
-  createSet(@GetOrgFromRequest() org: Organization, @Body() body: SetsDto) {
-    return this._content.saveSet(org.id, body);
-  }
-
-  @Put('/sets/:id')
-  updateSet(
+  @Delete(items)
+  delete(
     @GetOrgFromRequest() org: Organization,
-    @Param('id') id: string,
-    @Body() body: SetsDto
-  ) {
-    return this._content.saveSet(org.id, body, id);
-  }
-
-  @Delete('/sets/:id')
-  deleteSet(@GetOrgFromRequest() org: Organization, @Param('id') id: string) {
-    return this._content.deleteSet(org.id, id);
-  }
-
-  @Get('/signatures')
-  async signatures(@GetOrgFromRequest() org: Organization) {
-    return { signatures: await this._content.signatures(org.id) };
-  }
-
-  @Get('/signatures/default')
-  defaultSignature(@GetOrgFromRequest() org: Organization) {
-    return this._content.defaultSignature(org.id);
-  }
-
-  @Post('/signatures')
-  createSignature(
-    @GetOrgFromRequest() org: Organization,
-    @Body() body: SignatureDto
-  ) {
-    return this._content.saveSignature(org.id, body);
-  }
-
-  @Put('/signatures/:id')
-  updateSignature(
-    @GetOrgFromRequest() org: Organization,
-    @Param('id') id: string,
-    @Body() body: SignatureDto
-  ) {
-    return this._content.saveSignature(org.id, body, id);
-  }
-
-  @Delete('/signatures/:id')
-  deleteSignature(
-    @GetOrgFromRequest() org: Organization,
+    @Req() request: Request,
     @Param('id') id: string
   ) {
-    return this._content.deleteSignature(org.id, id);
-  }
-
-  @Get('/autoposts')
-  async autoposts(@GetOrgFromRequest() org: Organization) {
-    return { autoposts: await this._content.autoposts(org.id) };
-  }
-
-  @Post('/autoposts')
-  @CheckPolicies([AuthorizationActions.Create, Sections.WEBHOOKS])
-  createAutopost(
-    @GetOrgFromRequest() org: Organization,
-    @Body() body: AutopostDto
-  ) {
-    return this._content.saveAutopost(org.id, body);
+    return this._content.delete(org.id, kindOf(request), id);
   }
 
   @Post('/autoposts/test-feed')
   @HttpCode(200)
   testFeed(@Body() body: OnlyURL) {
-    return this._content.testFeed(body.url);
-  }
-
-  @Put('/autoposts/:id')
-  updateAutopost(
-    @GetOrgFromRequest() org: Organization,
-    @Param('id') id: string,
-    @Body() body: AutopostDto
-  ) {
-    return this._content.saveAutopost(org.id, body, id);
+    return this._autopostService.loadXML(body.url);
   }
 
   @Put('/autoposts/:id/active')
@@ -164,45 +83,6 @@ export class PlatformContentController {
     @Body() body: ActivateDto
   ) {
     return this._content.activateAutopost(org.id, id, body.active);
-  }
-
-  @Delete('/autoposts/:id')
-  deleteAutopost(
-    @GetOrgFromRequest() org: Organization,
-    @Param('id') id: string
-  ) {
-    return this._content.deleteAutopost(org.id, id);
-  }
-
-  @Get('/webhooks')
-  async webhooks(@GetOrgFromRequest() org: Organization) {
-    return { webhooks: await this._content.webhooks(org.id) };
-  }
-
-  @Post('/webhooks')
-  @CheckPolicies([AuthorizationActions.Create, Sections.WEBHOOKS])
-  createWebhook(
-    @GetOrgFromRequest() org: Organization,
-    @Body() body: WebhooksDto
-  ) {
-    return this._content.saveWebhook(org.id, body);
-  }
-
-  @Put('/webhooks/:id')
-  updateWebhook(
-    @GetOrgFromRequest() org: Organization,
-    @Param('id') id: string,
-    @Body() body: WebhooksDto
-  ) {
-    return this._content.saveWebhook(org.id, body, id);
-  }
-
-  @Delete('/webhooks/:id')
-  deleteWebhook(
-    @GetOrgFromRequest() org: Organization,
-    @Param('id') id: string
-  ) {
-    return this._content.deleteWebhook(org.id, id);
   }
 
   @Post('/webhooks/:id/test')
@@ -219,13 +99,9 @@ export class PlatformContentController {
   @Put('/settings/shortlink')
   async updateShortlink(
     @GetOrgFromRequest() org: Organization,
-    @Body() body: ShortlinkPreferenceDto
+    @Body() { shortlink }: ShortlinkPreferenceDto
   ) {
-    const { shortlink } =
-      await this._organizationService.updateShortlinkPreference(
-        org.id,
-        body.shortlink
-      );
+    await this._organizationService.updateShortlinkPreference(org.id, shortlink);
     return { shortlink };
   }
 }

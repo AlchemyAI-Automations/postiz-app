@@ -15,7 +15,6 @@ import { createReadStream, readFileSync, statSync } from 'fs';
 import { resolve, sep } from 'path';
 import { Readable } from 'stream';
 import { DashboardFunction } from '@gitroom/nestjs-libraries/integrations/dashboard.function.decorator';
-import { platformRequest } from '@gitroom/nestjs-libraries/platform/platform.gate';
 
 // Media reads answer headers in well under a second and the chunk sizes the
 // providers ask for finish in under two, with the slowest healthy read we
@@ -57,11 +56,12 @@ export function truncateForTemporal(value: any, max: number): string {
   }
 
   const str = typeof value === 'string' ? value : safeStringify(value);
+  // AlchemyAI: a network can repeat the token of the channel in its answer
   if (str.length <= max) {
-    return str;
+    return redactSecrets(str);
   }
 
-  return `${str.slice(0, max)}… [truncated ${str.length - max} chars]`;
+  return `${redactSecrets(str.slice(0, max))}… [truncated ${str.length - max} chars]`;
 }
 
 export class RefreshToken extends ApplicationFailure {
@@ -174,14 +174,16 @@ function safeStringify(obj: any) {
 export const redactSecrets = (text: string) =>
   String(text)
     .replace(
-      /((?:access_token|refresh_token|client_secret|token|key|secret)=)[^&\s"']+/gi,
+      /((?:access_token|refresh_token|client_secret|token|key|secret|signature)=["']?)[^&\s"',]+/gi,
       '$1[redacted]'
     )
     .replace(
       /("(?:authorization|access_token|refresh_token|accessToken|refreshToken|client_secret)"\s*:\s*")[^"]*/gi,
       '$1[redacted]'
     )
-    .replace(/(Bearer|OAuth)\s+[^\s"',]+/gi, '$1 [redacted]');
+    .replace(/(Bearer)\s+[^\s"',]+/gi, '$1 [redacted]')
+    // without a name, as Meta does: "Malformed access token EAAB..."
+    .replace(/((?:token|oauth)[^a-z0-9]+)[a-z0-9_|.:-]{20,}/gi, '$1[redacted]');
 
 export abstract class SocialAbstract {
   abstract identifier: string;
@@ -653,11 +655,6 @@ export abstract class SocialAbstract {
     // first so the timeout failure names it. Query string is dropped - some
     // providers carry access_token there and details are stored by Temporal.
     setHeartbeatDetails(`fetch ${stripQuery(url)}`);
-    // AlchemyAI: only while something is done for a client of Creatia
-    const platformOptions = platformRequest(options);
-    if (platformOptions) {
-      options = await platformOptions;
-    }
 
     const request = await fetch(url, {
       ...options,

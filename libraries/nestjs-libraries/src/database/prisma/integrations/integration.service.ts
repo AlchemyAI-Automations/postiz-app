@@ -34,12 +34,11 @@ import {
   EncryptionService,
   integrationEncryptedFields,
 } from '@gitroom/nestjs-libraries/services/encryption.service';
-import { PlatformConnecting } from '@gitroom/nestjs-libraries/platform/platform.connecting';
 import {
-  isPendingChannel,
   markWrongAccount,
+  PlatformConnecting,
   platformConnection,
-} from '@gitroom/nestjs-libraries/platform/platform.gate';
+} from '@gitroom/nestjs-libraries/platform/platform.connecting';
 
 dayjs.extend(utc);
 
@@ -171,7 +170,7 @@ export class IntegrationService {
           provider,
           { internalId, rootInternalId },
           isBetweenSteps,
-          save as Parameters<PlatformConnecting['save']>[4]
+          save
         )
       : save(this._integrationRepository, internalId, rootInternalId);
   }
@@ -270,7 +269,7 @@ export class IntegrationService {
     newProvider: string,
     auth: { id: string; username: string }
   ) {
-    markWrongAccount(); // AlchemyAI: for a client this never migrates
+    markWrongAccount(); // AlchemyAI: what every error below means
     const existing = await this._integrationRepository.getIntegrationByInternalId(
       org,
       oldInternalId
@@ -328,7 +327,6 @@ export class IntegrationService {
   ) {
     const sources = this._integrationManager.getMigrationSources(newProvider);
     if (
-      !!platformConnection() || // AlchemyAI
       !sources.length ||
       this._integrationManager.getSocialIntegration(newProvider).isBetweenSteps
     ) {
@@ -516,8 +514,7 @@ export class IntegrationService {
       org,
       String(getIntegrationInformation.id)
     );
-    const save = (repository: IntegrationRepository) =>
-      repository.updateIntegration(
+    const saved = await this._integrationRepository.updateIntegration(
       id,
       {
         picture: getIntegrationInformation.picture,
@@ -530,10 +527,6 @@ export class IntegrationService {
       },
       getIntegration
     );
-    // AlchemyAI: only the channels of Creatia wait with an id like that
-    const saved = await (isPendingChannel(getIntegration.internalId)
-      ? this._platformConnecting.open(org, save)
-      : save(this._integrationRepository));
 
     if (!saved) {
       throw new HttpException('Invalid request', HttpStatus.BAD_REQUEST);

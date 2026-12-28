@@ -409,6 +409,10 @@ export class FacebookProvider extends SocialAbstract implements SocialProvider {
       let nextUrl: string | undefined = startUrl;
       while (nextUrl) {
         const response = await (await fetch(nextUrl)).json();
+        // AlchemyAI: a login that expired is not a person without pages
+        if (response.error) {
+          throw new Error(response.error.message);
+        }
         if (response.data) {
           for (const page of response.data) {
             if (!seenIds.has(page.id)) {

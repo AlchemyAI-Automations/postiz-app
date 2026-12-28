@@ -1,13 +1,23 @@
-import { ArgumentsHost, Catch, HttpException } from '@nestjs/common';
+import {
+  applyDecorators,
+  ArgumentsHost,
+  CanActivate,
+  Catch,
+  Controller,
+  ExecutionContext,
+  HttpException,
+  UseFilters,
+  UseGuards,
+} from '@nestjs/common';
 import { BaseExceptionFilter } from '@nestjs/core';
+import { ApiTags } from '@nestjs/swagger';
 import { Response } from 'express';
 import { Prisma } from '@prisma/client';
 import { NotEnoughScopes } from '@gitroom/nestjs-libraries/integrations/social.abstract';
-import { SubscriptionException } from '@gitroom/backend/services/auth/permissions/permission.exception.class';
 
 // The queries are scoped by organization, so an id of another one is a row
 // that does not exist: 404 instead of the 500 of an unknown database error.
-// This one alone is what the upstream public controller uses.
+// This one alone is what the public controller of upstream uses.
 @Catch(Prisma.PrismaClientKnownRequestError)
 export class PlatformNotFoundFilter extends BaseExceptionFilter {
   catch(exception: Prisma.PrismaClientKnownRequestError, host: ArgumentsHost) {
@@ -26,10 +36,9 @@ export class PlatformNotFoundFilter extends BaseExceptionFilter {
 // Every error of the platform API is { msg, code? }, the shape that the public
 // API already had for its own errors
 @Catch(HttpException, NotEnoughScopes)
-export class PlatformExceptionFilter {
+class PlatformExceptionFilter {
   catch(exception: HttpException | NotEnoughScopes, host: ArgumentsHost) {
     const response = host.switchToHttp().getResponse<Response>();
-
     if (exception instanceof NotEnoughScopes) {
       response
         .status(409)
@@ -37,25 +46,33 @@ export class PlatformExceptionFilter {
       return;
     }
 
-    const status = exception.getStatus();
-    if (exception instanceof SubscriptionException) {
-      response
-        .status(status)
-        .json({ msg: 'The plan does not allow it', code: 'plan_limit' });
-      return;
-    }
-
     const body = exception.getResponse() as any;
-    if (body?.msg) {
-      response.status(status).json(body);
-      return;
-    }
-
-    // class-validator gives a list, the services of Postiz a text
-    const messages = [body?.message ?? exception.message].flat();
-    response.status(status).json({
-      msg: messages.join('. '),
-      ...(messages.length > 1 ? { errors: messages } : {}),
-    });
+    response.status(exception.getStatus()).json(
+      body?.msg
+        ? body
+        : // class-validator gives a list, the services of Postiz a text
+          { msg: [body?.message ?? exception.message].flat().join('. ') }
+    );
   }
 }
+
+// An application with OAuth was approved to publish and to read. The person
+// never agreed to what these routes do, so they need the key.
+class PlatformKeyGuard implements CanActivate {
+  canActivate(context: ExecutionContext) {
+    if (context.switchToHttp().getRequest().isOAuthApp) {
+      throw new HttpException({ msg: 'Unauthorized' }, 403);
+    }
+    return true;
+  }
+}
+
+// AlchemyAI: the controllers of the platform API, see
+// alchemyai/PLATFORM_API.md
+export const PlatformController = () =>
+  applyDecorators(
+    ApiTags('Public API'),
+    Controller('/public/v1'),
+    UseGuards(PlatformKeyGuard),
+    UseFilters(PlatformExceptionFilter, PlatformNotFoundFilter)
+  );

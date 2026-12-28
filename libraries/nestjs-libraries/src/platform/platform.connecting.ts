@@ -1,4 +1,5 @@
-import { HttpException, Injectable } from '@nestjs/common';
+import { AsyncLocalStorage } from 'async_hooks';
+import { Injectable } from '@nestjs/common';
 import { Integration, Prisma } from '@prisma/client';
 import {
   PrismaRepository,
@@ -7,25 +8,35 @@ import {
 import { IntegrationRepository } from '@gitroom/nestjs-libraries/database/prisma/integrations/integration.repository';
 import { EncryptionService } from '@gitroom/nestjs-libraries/services/encryption.service';
 import { NotEnoughScopes } from '@gitroom/nestjs-libraries/integrations/social.abstract';
-import {
-  PENDING_PREFIX,
-  platformConnection,
-} from '@gitroom/nestjs-libraries/platform/platform.gate';
+import { platformError } from '@gitroom/nestjs-libraries/platform/platform.error';
 
-export const organizationPaused = () =>
-  new HttpException(
-    {
-      msg: 'This organization is paused, resume it before connecting channels',
-      code: 'organization_paused',
-    },
-    409
-  );
+// Set while a channel is being connected for Creatia: the code that connects
+// is the one of upstream, and for everybody else nothing here does anything
+type Connection = {
+  // names the channel until its page is chosen
+  attempt: string;
+  // the one of Creatia, when it happens in a browser: it has to be confirmed
+  state?: string;
+  isWrongAccount?: boolean;
+};
+const connecting = new AsyncLocalStorage<Connection>();
 
-export const organizationNotFound = () =>
-  new HttpException({ msg: 'Organization not found' }, 404);
+export const runPlatformConnection = <T>(
+  connection: Connection,
+  connect: () => Promise<T>
+) => connecting.run(connection, connect);
+export const platformConnection = () => connecting.getStore();
 
-// Holds the row of the organization until the transaction ends. Everything
-// that pauses, resumes, deletes or connects goes through here first.
+// The login does not have the account of the channel to connect again
+export const markWrongAccount = () => {
+  const connection = connecting.getStore();
+  if (connection) {
+    connection.isWrongAccount = true;
+  }
+};
+
+// Holds the row of the organization until the transaction ends: a connection
+// and a deletion at the same time are one after the other
 export const lockOrganization = async (
   tx: Prisma.TransactionClient,
   id: string
@@ -35,13 +46,13 @@ export const lockOrganization = async (
     data: { updatedAt: new Date() },
   });
   if (!count) {
-    throw organizationNotFound();
+    throw platformError(404, 'Organization not found');
   }
 };
 
-// How the channels of Creatia are written: with the row of the organization
-// held, so a pause or a deletion comes entirely before (and then nothing is
-// written) or after. The network was already asked, outside.
+const confirmDeadline = () => new Date(Date.now() - 24 * 60 * 60 * 1000);
+
+// How the channels of Creatia are written, after the network was asked
 @Injectable()
 export class PlatformConnecting {
   constructor(
@@ -49,42 +60,6 @@ export class PlatformConnecting {
     private _unconfirmed: PrismaRepository<'platformUnconfirmedChannel'>,
     private _encryptionService: EncryptionService
   ) {}
-
-  open<T>(
-    org: string,
-    write: (
-      repository: IntegrationRepository,
-      tx: Prisma.TransactionClient
-    ) => Promise<T>
-  ): Promise<T> {
-    return this._transaction.model.$transaction(
-      async (tx) => {
-        await lockOrganization(tx, org);
-        if (
-          await tx.platformPause.count({
-            where: { organizationId: org, endedAt: null },
-          })
-        ) {
-          throw organizationPaused();
-        }
-        const model = { model: tx } as any;
-        return write(
-          new IntegrationRepository(
-            model,
-            model,
-            model,
-            model,
-            model,
-            model,
-            this._encryptionService
-          ),
-          tx
-        );
-      },
-      // saving the page of a channel also stores its picture
-      { maxWait: 10_000, timeout: 60_000 }
-    );
-  }
 
   // The channel of the connection that is running (platformConnection)
   save(
@@ -96,38 +71,48 @@ export class PlatformConnecting {
       repository: IntegrationRepository,
       internalId: string,
       rootInternalId?: string
-    ) => Promise<Integration>
-  ): Promise<Integration> {
+    ) => Promise<Integration | null>
+  ) {
     const { attempt, state } = platformConnection()!;
+    // A login of Facebook gives the same account id for Facebook and for
+    // Instagram: until its page is chosen a channel has the id of its attempt,
+    // so two connections at the same time are two channels
     const internalId = isBetweenSteps
-      ? PENDING_PREFIX + attempt
+      ? `pending:${attempt}`
       : account.internalId;
     const rootInternalId =
       account.rootInternalId ||
       (isBetweenSteps ? account.internalId : undefined);
 
-    return this.open(org, async (repository, tx) => {
-      const existing = await tx.integration.findUnique({
-        where: {
-          organizationId_internalId: { organizationId: org, internalId },
-        },
-        select: {
-          deletedAt: true,
-          providerIdentifier: true,
-          platformUnconfirmed: { select: { state: true } },
-        },
+    return this._transaction.model.$transaction(async (tx) => {
+      await lockOrganization(tx, org);
+      const existing = await tx.integration.findFirst({
+        where: { organizationId: org, internalId, deletedAt: null },
+        select: { providerIdentifier: true, platformUnconfirmed: true },
       });
-      const isNew = !existing || !!existing.deletedAt;
       // two networks can give the same id, and saving it would turn a working
       // channel into one of the other network
-      if (!isNew && existing.providerIdentifier !== provider) {
+      if (existing && existing.providerIdentifier !== provider) {
         throw new NotEnoughScopes(
           'This account is already connected as another channel'
         );
       }
 
-      const saved = await write(repository, internalId, rootInternalId);
-      if (!state || (!isNew && !existing.platformUnconfirmed)) {
+      const model = { model: tx } as any;
+      const saved = (await write(
+        new IntegrationRepository(
+          model,
+          model,
+          model,
+          model,
+          model,
+          model,
+          this._encryptionService
+        ),
+        internalId,
+        rootInternalId
+      ))!;
+      if (!state || (existing && !existing.platformUnconfirmed)) {
         return saved;
       }
 
@@ -139,10 +124,9 @@ export class PlatformConnecting {
         create: { integrationId: saved.id, state },
         update: { state, createdAt: new Date() },
       });
-      await tx.integration.update({
+      await tx.integration.updateMany({
         where: { id: saved.id },
         data: { disabled: true },
-        select: { id: true },
       });
       return { ...saved, disabled: true };
     });
@@ -154,22 +138,40 @@ export class PlatformConnecting {
     }));
   }
 
-  // `state` is the one of the session that Creatia has open
+  // `state` is the one of the session that Creatia has open. False when the
+  // channel is of another one, or when its day passed
   confirm(org: string, integrationId: string, state: string) {
     return this._transaction.model.$transaction(async (tx) => {
       const { count } = await tx.platformUnconfirmedChannel.deleteMany({
-        where: { integrationId, state, integration: { organizationId: org } },
+        where: {
+          integrationId,
+          state,
+          createdAt: { gte: confirmDeadline() },
+          integration: { organizationId: org, deletedAt: null },
+        },
       });
       if (count) {
-        await tx.integration.update({
+        await tx.integration.updateMany({
           where: { id: integrationId },
           data: { disabled: false },
-          select: { id: true },
         });
       }
       return !(await tx.platformUnconfirmedChannel.count({
         where: { integrationId },
       }));
+    });
+  }
+
+  // Connected by somebody who never came back to Creatia, or who was not the
+  // person of the session: nobody has to keep their tokens
+  discardUnconfirmed() {
+    return this._transaction.model.$transaction(async (tx) => {
+      const where = { createdAt: { lt: confirmDeadline() } };
+      await tx.integration.updateMany({
+        where: { platformUnconfirmed: where },
+        data: { deletedAt: new Date(), token: '', refreshToken: '' },
+      });
+      await tx.platformUnconfirmedChannel.deleteMany({ where });
     });
   }
 }

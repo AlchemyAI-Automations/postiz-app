@@ -2,10 +2,10 @@ import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaRepository } from '@gitroom/nestjs-libraries/database/prisma/prisma.service';
 import { PostsRepository } from '@gitroom/nestjs-libraries/database/prisma/posts/posts.repository';
-import { ListPlatformPostsDto } from '@gitroom/nestjs-libraries/dtos/platform/platform.posts.dto';
+import { ListPlatformPostsDto } from '@gitroom/nestjs-libraries/dtos/platform/platform.dto';
 import { describePostError } from '@gitroom/nestjs-libraries/platform/platform.post.error';
 
-const platformPostSelect = {
+const select = {
   id: true,
   group: true,
   batchId: true,
@@ -32,11 +32,9 @@ const platformPostSelect = {
   },
 } satisfies Prisma.PostSelect;
 
-const CHANGES_DELAY_MS = 60_000;
+type PostRow = Prisma.PostGetPayload<{ select: typeof select }>;
 
-type PlatformPostRow = Prisma.PostGetPayload<{
-  select: typeof platformPostSelect;
-}>;
+export type ChangesPosition = { updatedAt: Date; id: string };
 
 // The state of the posts for Creatia: one row per post and channel, always
 // with the reason of a failure. Comments of a thread are part of their post.
@@ -47,16 +45,14 @@ export class PlatformPostsRepository {
     private _postsRepository: PostsRepository
   ) {}
 
-  private describe({ integration, tags, error, ...post }: PlatformPostRow) {
+  private describe({ integration, error, tags, ...post }: PostRow) {
     return {
       ...post,
       // the stored error stays on the row after a retry succeeds
-      ...(post.state === 'ERROR'
-        ? describePostError(
-            error,
-            this._postsRepository.curatedError(error, integration)
-          )
-        : { error: null, errorCode: null }),
+      ...describePostError(
+        post.state === 'ERROR' ? error : null,
+        this._postsRepository.curatedError(error, integration)
+      ),
       integration: {
         id: integration.id,
         identifier: integration.providerIdentifier,
@@ -73,14 +69,10 @@ export class PlatformPostsRepository {
       organizationId,
       deletedAt: null,
       parentPostId: null,
-      ...(query.startDate || query.endDate
-        ? {
-            publishDate: {
-              ...(query.startDate ? { gte: new Date(query.startDate) } : {}),
-              ...(query.endDate ? { lte: new Date(query.endDate) } : {}),
-            },
-          }
-        : {}),
+      publishDate: {
+        ...(query.startDate ? { gte: new Date(query.startDate) } : {}),
+        ...(query.endDate ? { lte: new Date(query.endDate) } : {}),
+      },
       ...(query.state?.length ? { state: { in: query.state } } : {}),
       ...(query.integration?.length
         ? { integrationId: { in: query.integration } }
@@ -92,105 +84,69 @@ export class PlatformPostsRepository {
     const [rows, total] = await Promise.all([
       this._post.model.post.findMany({
         where,
-        select: platformPostSelect,
+        select,
         orderBy: [{ publishDate: 'asc' }, { id: 'asc' }],
         skip: page * limit,
         take: limit,
       }),
       this._post.model.post.count({ where }),
     ]);
-
-    return {
-      posts: rows.map((row) => this.describe(row)),
-      total,
-      page,
-      limit,
-      hasMore: page * limit + rows.length < total,
-    };
+    return { posts: rows.map((row) => this.describe(row)), total };
   }
 
-  // The posts that changed since a checkpoint, oldest change first. The
-  // checkpoint is the last row that was read, not a page: a post that changes
-  // meanwhile moves to the end and comes again, and no other one is skipped.
-  // The window ends a minute ago, because `updatedAt` is written before its
-  // transaction is visible. A longer one would still be missed: PLATFORM_API.md
-  // asks for a full reading now and then.
-  async changes(
-    organizationId: string,
-    after: { updatedAt: Date; id: string },
-    limit: number
-  ) {
-    const until = new Date(Date.now() - CHANGES_DELAY_MS);
+  // The posts of every client that changed after a position, oldest first
+  async changes(after: ChangesPosition, limit: number) {
     const rows = await this._post.model.post.findMany({
       where: {
-        organizationId,
+        organization: { platform: { isNot: null } },
         parentPostId: null,
-        updatedAt: { gte: after.updatedAt, lte: until },
+        updatedAt: { gte: after.updatedAt },
         OR: [
           { updatedAt: { gt: after.updatedAt } },
-          { updatedAt: after.updatedAt, id: { gt: after.id } },
+          { id: { gt: after.id } },
         ],
       },
-      select: { ...platformPostSelect, deletedAt: true },
+      select: {
+        ...select,
+        deletedAt: true,
+        organizationId: true,
+        organization: { select: { platform: { select: { externalId: true } } } },
+      },
       orderBy: [{ updatedAt: 'asc' }, { id: 'asc' }],
-      take: limit + 1,
+      take: limit,
     });
 
-    const page = rows.slice(0, limit);
-    return {
-      posts: page.map(({ deletedAt, ...row }) => ({
-        ...this.describe(row),
-        deleted: !!deletedAt,
-      })),
-      last: page.at(-1),
-      hasMore: rows.length > limit,
-    };
+    return rows.map(({ deletedAt, organizationId, organization, ...row }) => ({
+      ...this.describe(row),
+      organizationId,
+      externalId: organization.platform!.externalId,
+      deleted: !!deletedAt,
+    }));
   }
 
   async get(organizationId: string, id: string) {
     const row = await this._post.model.post.findFirst({
       where: { id, organizationId, deletedAt: null, parentPostId: null },
-      select: platformPostSelect,
+      select,
     });
-
     return row ? this.describe(row) : null;
   }
 
-  getThread(organizationId: string, group: string) {
-    return this._post.model.post.findMany({
-      where: { organizationId, group, deletedAt: null },
-      select: {
-        id: true,
-        parentPostId: true,
-        content: true,
-        delay: true,
-        image: true,
-        settings: true,
-        releaseURL: true,
+  // Like PostsRepository.changeDate, only while the post is as it was seen
+  async changeDate(
+    organizationId: string,
+    { id, state, publishDate }: Pick<PostRow, 'id' | 'state' | 'publishDate'>,
+    date: Date
+  ) {
+    const { count } = await this._post.model.post.updateMany({
+      where: { id, organizationId, state, publishDate, deletedAt: null },
+      data: {
+        publishDate: date,
+        state: state === 'DRAFT' ? 'DRAFT' : 'QUEUE',
+        releaseId: null,
+        releaseURL: null,
       },
     });
-  }
-
-  // For the events: any organization, because the id comes from a workflow
-  async getForEvent(id: string) {
-    const row = await this._post.model.post.findFirst({
-      where: { id, deletedAt: null, parentPostId: null },
-      select: {
-        ...platformPostSelect,
-        organizationId: true,
-        organization: { select: { platform: { select: { externalId: true } } } },
-      },
-    });
-
-    if (!row) {
-      return null;
-    }
-
-    const { organizationId, organization, ...post } = row;
-    return {
-      ...this.describe(post),
-      orgId: organizationId,
-      externalId: organization.platform?.externalId || null,
-    };
+    return !!count;
   }
 }

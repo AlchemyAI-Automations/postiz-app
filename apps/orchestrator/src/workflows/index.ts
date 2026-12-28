@@ -20,4 +20,3 @@ export * from './generate.video.workflow';
 export * from './process.media.workflow';
 export * from './clipping.workflow';
 export * from './encrypt.tokens.workflow';
-export * from './platform.post.workflow.v1';

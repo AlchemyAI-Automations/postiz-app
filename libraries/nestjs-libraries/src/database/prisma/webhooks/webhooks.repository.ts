@@ -2,7 +2,6 @@ import { PrismaRepository } from '@gitroom/nestjs-libraries/database/prisma/pris
 import { Injectable } from '@nestjs/common';
 import { WebhooksDto } from '@gitroom/nestjs-libraries/dtos/webhooks/webhooks.dto';
 import { v4 as uuidv4 } from 'uuid';
-import { uniq } from 'lodash';
 
 @Injectable()
 export class WebhooksRepository {
@@ -17,11 +16,8 @@ export class WebhooksRepository {
     });
   }
 
-  // AlchemyAI: without the channels of another organization, that could be
-  // linked before the write was checked. A webhook that had one is marked and
-  // never called: with its filter gone it would get the posts of every channel
-  async getWebhooks(orgId: string) {
-    const webhooks = await this._webhooks.model.webhooks.findMany({
+  getWebhooks(orgId: string) {
+    return this._webhooks.model.webhooks.findMany({
       where: {
         organizationId: orgId,
         deletedAt: null,
@@ -34,25 +30,11 @@ export class WebhooksRepository {
                 id: true,
                 picture: true,
                 name: true,
-                organizationId: true,
               },
             },
           },
         },
       },
-    });
-
-    return webhooks.map((webhook) => {
-      const integrations = webhook.integrations
-        .filter(({ integration }) => integration.organizationId === orgId)
-        .map(({ integration: { organizationId, ...integration } }) => ({
-          integration,
-        }));
-      return {
-        ...webhook,
-        integrations,
-        isInconsistent: integrations.length !== webhook.integrations.length,
-      };
     });
   }
 
@@ -69,11 +51,6 @@ export class WebhooksRepository {
   }
 
   async createWebhook(orgId: string, body: WebhooksDto) {
-    // AlchemyAI: in one write. Without its channels a webhook gets the posts of
-    // all of them, so it can never exist (or stay) without the ones it asked for
-    const channels = uniq(body.integrations.map(({ id }) => id)).map((id) => ({
-      integrationId: id,
-    }));
     const { id } = await this._webhooks.model.webhooks.upsert({
       where: {
         id: body.id || uuidv4(),
@@ -83,16 +60,24 @@ export class WebhooksRepository {
         organizationId: orgId,
         url: body.url,
         name: body.name,
-        integrations: {
-          create: channels,
-        },
       },
       update: {
         url: body.url,
         name: body.name,
+      },
+    });
+
+    await this._webhooks.model.webhooks.update({
+      where: {
+        id,
+        organizationId: orgId,
+      },
+      data: {
         integrations: {
           deleteMany: {},
-          create: channels,
+          create: body.integrations.map((integration) => ({
+            integrationId: integration.id,
+          })),
         },
       },
     });

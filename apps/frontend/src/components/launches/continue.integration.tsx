@@ -66,10 +66,14 @@ export const ContinueIntegration: FC<{
         refresh: searchParams.refresh || '',
       };
     }
+    // AlchemyAI: X says it like this when the person cancels. Without a code it
+    // is an error, as in the other networks
+    if (provider === 'x' && searchParams.denied) {
+      return { state: searchParams.denied, error: 'access_denied' };
+    }
     if (provider === 'x') {
       return {
-        // AlchemyAI: X sends `denied` instead when the person cancels
-        state: searchParams.oauth_token || searchParams.denied || '',
+        state: searchParams.oauth_token || '',
         code: searchParams.oauth_verifier || '',
         refresh: searchParams.refresh || '',
       };

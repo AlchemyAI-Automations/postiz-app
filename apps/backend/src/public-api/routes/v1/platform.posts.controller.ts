@@ -1,23 +1,9 @@
-import {
-  Body,
-  Controller,
-  Get,
-  HttpCode,
-  Param,
-  Post,
-  Put,
-  Query,
-  UseFilters,
-} from '@nestjs/common';
-import { ApiTags } from '@nestjs/swagger';
+import { Body, Get, HttpCode, Param, Post, Put, Query } from '@nestjs/common';
 import { Organization } from '@prisma/client';
 import { GetOrgFromRequest } from '@gitroom/nestjs-libraries/user/org.from.request';
 import { PostsService } from '@gitroom/nestjs-libraries/database/prisma/posts/posts.service';
 import { PlatformPostsService } from '@gitroom/nestjs-libraries/platform/platform.posts.service';
-import {
-  PlatformExceptionFilter,
-  PlatformNotFoundFilter,
-} from '@gitroom/backend/public-api/platform/platform.exception.filter';
+import { PlatformController } from '@gitroom/backend/public-api/platform/platform.controller';
 import { preparePublicPost } from '@gitroom/backend/public-api/platform/platform.prepare.post';
 import {
   CreatePublicCommentDto,
@@ -25,15 +11,11 @@ import {
 } from '@gitroom/nestjs-libraries/dtos/comments/add.comment.dto';
 import {
   ChangePlatformPostDateDto,
-  ListPlatformPostChangesDto,
   ListPlatformPostsDto,
-} from '@gitroom/nestjs-libraries/dtos/platform/platform.posts.dto';
+} from '@gitroom/nestjs-libraries/dtos/platform/platform.dto';
 
-// AlchemyAI: the state of the posts and what the panel does with one that
-// already exists. See alchemyai/PLATFORM_API.md
-@ApiTags('Public API')
-@Controller('/public/v1')
-@UseFilters(PlatformExceptionFilter, PlatformNotFoundFilter)
+// The state of the posts and what the panel does with one that already exists
+@PlatformController()
 export class PlatformPostsController {
   constructor(
     private _posts: PlatformPostsService,
@@ -53,14 +35,6 @@ export class PlatformPostsController {
     return this._posts.list(org.id, query);
   }
 
-  @Get('/posts/changes')
-  changes(
-    @GetOrgFromRequest() org: Organization,
-    @Query() query: ListPlatformPostChangesDto
-  ) {
-    return this._posts.changes(org.id, query);
-  }
-
   // The body of POST /posts, with the same checks and without creating it
   @Post('/posts/validate')
   @HttpCode(200)
@@ -70,6 +44,7 @@ export class PlatformPostsController {
       org.id,
       rawBody
     );
+    await this._postsService.assertOwnReferences(org.id, body.posts);
     return {
       valid: validation.every(
         ({ valid, errors, emptyContent, tooLong }) =>

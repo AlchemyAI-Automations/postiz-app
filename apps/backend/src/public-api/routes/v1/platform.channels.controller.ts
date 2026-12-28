@@ -1,22 +1,9 @@
-import {
-  Body,
-  Controller,
-  Get,
-  HttpCode,
-  Param,
-  Post,
-  Put,
-  UseFilters,
-} from '@nestjs/common';
-import { ApiTags } from '@nestjs/swagger';
+import { Body, Get, HttpCode, Param, Post, Put } from '@nestjs/common';
 import { Organization } from '@prisma/client';
 import { GetOrgFromRequest } from '@gitroom/nestjs-libraries/user/org.from.request';
 import { IntegrationManager } from '@gitroom/nestjs-libraries/integrations/integration.manager';
 import { IntegrationService } from '@gitroom/nestjs-libraries/database/prisma/integrations/integration.service';
-import {
-  PlatformExceptionFilter,
-  PlatformNotFoundFilter,
-} from '@gitroom/backend/public-api/platform/platform.exception.filter';
+import { PlatformController } from '@gitroom/backend/public-api/platform/platform.controller';
 import { PlatformChannelsService } from '@gitroom/backend/public-api/platform/platform.channels.service';
 import { PlatformConnectionsService } from '@gitroom/backend/public-api/platform/platform.connections.service';
 import { PlatformNetworksService } from '@gitroom/nestjs-libraries/platform/platform.networks.service';
@@ -25,24 +12,18 @@ import { IntegrationNameDto } from '@gitroom/nestjs-libraries/dtos/integrations/
 import { IntegrationTimeDto } from '@gitroom/nestjs-libraries/dtos/integrations/integration.time.dto';
 import { PlugDto } from '@gitroom/nestjs-libraries/dtos/plugs/plug.dto';
 import {
+  ActivateDto,
   AuthorizeChannelDto,
+  ChannelGroupDto,
+  ChannelSettingsDto,
   ChooseOptionDto,
   ConfirmChannelDto,
   ConnectFieldsDto,
-} from '@gitroom/nestjs-libraries/dtos/platform/platform.connections.dto';
-import {
-  ActivateDto,
-  ChannelGroupDto,
-  ChannelNicknameDto,
-  ChannelSettingsDto,
   MentionsDto,
-} from '@gitroom/nestjs-libraries/dtos/platform/platform.channels.dto';
+} from '@gitroom/nestjs-libraries/dtos/platform/platform.dto';
 
-// AlchemyAI: networks, connecting a channel and its settings, without the
-// panel. See alchemyai/PLATFORM_API.md
-@ApiTags('Public API')
-@Controller('/public/v1')
-@UseFilters(PlatformExceptionFilter, PlatformNotFoundFilter)
+// Networks, connecting a channel and its settings, without the panel
+@PlatformController()
 export class PlatformChannelsController {
   constructor(
     private _networks: PlatformNetworksService,
@@ -66,17 +47,12 @@ export class PlatformChannelsController {
   async renameGroup(
     @GetOrgFromRequest() org: Organization,
     @Param('id') id: string,
-    @Body() body: CustomerNameDto
+    @Body() { name }: CustomerNameDto
   ) {
-    const group = await this._integrationService.updateCustomerName(
-      org.id,
-      id,
-      body.name
-    );
-    return { id: group.id, name: group.name };
+    await this._integrationService.updateCustomerName(org.id, id, name);
+    return { id, name };
   }
 
-  // The plan of the organization is checked by the service in both
   @Post('/integrations/authorize')
   @HttpCode(200)
   authorize(
@@ -111,8 +87,8 @@ export class PlatformChannelsController {
   }
 
   @Get('/integrations/:id/options')
-  options(@GetOrgFromRequest() org: Organization, @Param('id') id: string) {
-    return this._connections.options(org, id);
+  async options(@GetOrgFromRequest() org: Organization, @Param('id') id: string) {
+    return { options: await this._connections.options(org, id) };
   }
 
   @Post('/integrations/:id/options')
@@ -126,30 +102,26 @@ export class PlatformChannelsController {
   }
 
   @Put('/integrations/:id/name')
-  rename(
+  async rename(
     @GetOrgFromRequest() org: Organization,
     @Param('id') id: string,
     @Body() body: IntegrationNameDto
   ) {
-    return this._channels.rename(org.id, id, body.name);
+    await this._channels.load(org.id, id);
+    await this._integrationService.updateCustomName(org.id, id, body.name);
+    return this._channels.get(org.id, id);
   }
 
-  @Put('/integrations/:id/nickname')
-  setNickname(
-    @GetOrgFromRequest() org: Organization,
-    @Param('id') id: string,
-    @Body() body: ChannelNicknameDto
-  ) {
-    return this._channels.setNickname(org, id, body);
-  }
-
+  // Into the group with that name, created if needed, or out of its group
   @Put('/integrations/:id/group')
-  setGroup(
+  async setGroup(
     @GetOrgFromRequest() org: Organization,
     @Param('id') id: string,
-    @Body() body: ChannelGroupDto
+    @Body() { name = '' }: ChannelGroupDto
   ) {
-    return this._channels.setGroup(org.id, id, body);
+    await this._channels.load(org.id, id);
+    await this._integrationService.updateOnCustomerName(org.id, id, name);
+    return this._channels.get(org.id, id);
   }
 
   @Put('/integrations/:id/times')

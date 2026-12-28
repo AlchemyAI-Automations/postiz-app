@@ -53,91 +53,22 @@ model Organization {
   @@index([deletedAt])
 }
 
-// AlchemyAI: the organizations that Creatia creates through the platform API
-// (alchemyai/PLATFORM_API.md) and how their posts go out. Tables of their own:
-// the ones that everybody else uses do not change. An organization has its row
-// since it exists, or it never gets one.
+// AlchemyAI: the organizations that Creatia made through the platform API
+// (alchemyai/PLATFORM_API.md), the only ones that it administers
 model PlatformOrganization {
-  organizationId String                @id
-  externalId     String                @unique
-  createdAt      DateTime              @default(now())
-  updatedAt      DateTime              @updatedAt
-  organization   Organization          @relation(fields: [organizationId], references: [id])
-  pauses         PlatformPause[]
-  publications   PlatformPublication[]
+  organizationId String       @id
+  externalId     String       @unique
+  createdAt      DateTime     @default(now())
+  organization   Organization @relation(fields: [organizationId], references: [id])
 }
 
-// Every pause, also the ones that ended: what had to go out in one never does,
-// however late somebody looks at it
-model PlatformPause {
-  id             String               @id @default(uuid())
-  organizationId String
-  startedAt      DateTime             @default(now())
-  endedAt        DateTime?
-  organization   PlatformOrganization @relation(fields: [organizationId], references: [organizationId])
-
-  @@index([organizationId, endedAt])
-}
-
-// One time that a post has to go out: another date, or the next time of a post
-// that repeats, is another row. `phase` is written before asking the network
-// for anything, so it says if somebody can try again
-// (platform.publications.service.ts).
-model PlatformPublication {
-  id             String               @id @default(uuid())
-  organizationId String
-  postId         String
-  dueAt          DateTime
-  // waiting, preparing, sending, pending; then published, failed, cancelled
-  phase          String               @default("waiting")
-  // null once it is over: a post never has two that are not
-  open           Boolean?             @default(true)
-  // 0 is the post, the rest are its comments
-  step           Int                  @default(0)
-  runId          String?
-  startedAt      DateTime?
-  createdAt      DateTime             @default(now())
-  updatedAt      DateTime             @updatedAt
-  organization   PlatformOrganization @relation(fields: [organizationId], references: [organizationId])
-  post           Post                 @relation(fields: [postId], references: [id], onDelete: Cascade)
-
-  @@unique([postId, open])
-  @@index([open, phase, dueAt])
-}
-
-// A channel that somebody connected in a browser, until Creatia says that it
-// was the person of its session. It is disabled meanwhile.
+// AlchemyAI: a channel that somebody connected in a browser, until Creatia says
+// that it was the person of its session. It is disabled meanwhile.
 model PlatformUnconfirmedChannel {
   integrationId String      @id
   state         String
   createdAt     DateTime    @default(now())
   integration   Integration @relation(fields: [integrationId], references: [id], onDelete: Cascade)
-}
-
-// The events for Creatia, sent by PlatformEventsService until answered.
-// `sequence` only grows: it is the version of the post or channel.
-model PlatformEvent {
-  id            String       @id @default(uuid())
-  sequence      Int          @unique @default(autoincrement())
-  // what happened, once: the same thing written twice is one event
-  dedupeKey     String       @unique
-  type          String
-  postId        String?
-  integrationId String?
-  payload       String?
-  attempts      Int          @default(0)
-  lastError     String?
-  createdAt     DateTime     @default(now())
-  nextAttemptAt DateTime     @default(now())
-  deliveredAt   DateTime?
-  supersededAt  DateTime?
-  expiredAt     DateTime?
-  post          Post?        @relation(fields: [postId], references: [id])
-  integration   Integration? @relation(fields: [integrationId], references: [id])
-
-  @@index([postId, sequence])
-  @@index([integrationId, sequence])
-  @@index([deliveredAt, supersededAt, expiredAt, nextAttemptAt])
 }
 
 model Tags {
@@ -490,7 +421,6 @@ model Integration {
   orderItems            OrderItems[]
   plugs                 Plugs[]
   posts                 Post[]
-  platformEvents        PlatformEvent[]
   platformUnconfirmed   PlatformUnconfirmedChannel?
 
   @@unique([organizationId, internalId])
@@ -578,8 +508,6 @@ model Post {
   createdAt                  DateTime                  @default(now())
   updatedAt                  DateTime                  @updatedAt
   deletedAt                  DateTime?
-  platformEvents             PlatformEvent[]
-  platformPublications       PlatformPublication[]
   comments                   Comments[]
   errors                     Errors[]
   payoutProblems             PayoutProblems[]
@@ -609,6 +537,7 @@ model Post {
   @@index([intervalInDays])
   @@index([lastMessageId])
   @@index([createdAt])
+  @@index([updatedAt]) // AlchemyAI: GET /platform/posts/changes, every minute
   @@index([integrationId])
 }
 

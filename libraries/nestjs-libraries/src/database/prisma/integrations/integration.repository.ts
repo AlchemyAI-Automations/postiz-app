@@ -207,6 +207,7 @@ export class IntegrationRepository {
       id,
       providerIdentifier: read.providerIdentifier,
       internalId: read.internalId,
+      deletedAt: null as Date | null, // AlchemyAI
     };
 
     const picked = await this._integration.model.integration.findFirst({
@@ -283,7 +284,8 @@ export class IntegrationRepository {
         ...(fresh?.tokenExpiration
           ? { tokenExpiration: fresh.tokenExpiration }
           : {}),
-        disabled: false,
+        // AlchemyAI: a channel that was turned off stays off, with its posts
+        disabled: !!existing?.disabled,
         deletedAt: null,
         refreshNeeded: false,
       },
@@ -477,9 +479,7 @@ export class IntegrationRepository {
       await this._integration.model.integration.updateMany({
         where: {
           NOT: except,
-          // AlchemyAI: never the channels of another organization, even when
-          // the same person connected both
-          organizationId: org,
+          organizationId: org, // AlchemyAI: never the channels of another one
           rootInternalId: rootId,
           // only the same provider's ids come from the same login: another
           // provider's id can be anything its server answers, and would get
@@ -490,9 +490,7 @@ export class IntegrationRepository {
         },
         data: {
           token,
-          // AlchemyAI: an empty one would leave the channel without a way to
-          // renew its token
-          ...(refreshToken ? { refreshToken } : {}),
+          ...(refreshToken ? { refreshToken } : {}), // AlchemyAI: never emptied
           refreshNeeded: false,
           ...(expiresIn
             ? { tokenExpiration: new Date(Date.now() + expiresIn * 1000) }
@@ -641,6 +639,8 @@ export class IntegrationRepository {
         where: {
           organizationId: org,
           id,
+          // AlchemyAI: nothing uses the login of somebody that nobody confirmed
+          platformUnconfirmed: null,
         },
       })
     );
@@ -737,7 +737,7 @@ export class IntegrationRepository {
             customer: {
               connect: {
                 id: group,
-                orgId: org, // AlchemyAI: scoped, upstream takes any group id
+                orgId: org, // AlchemyAI
               },
             },
           },
@@ -778,8 +778,8 @@ export class IntegrationRepository {
   // Without the tokens: nothing that lists the channels uses them, and a list
   // that never decrypts can never fail on a token (it is also read while a
   // payment webhook changes a subscription)
-  async getIntegrationsList(org: string) {
-    const integrations = await this._integration.model.integration.findMany({
+  getIntegrationsList(org: string) {
+    return this._integration.model.integration.findMany({
       where: {
         organizationId: org,
         deletedAt: null,
@@ -792,14 +792,6 @@ export class IntegrationRepository {
         customer: true,
       },
     });
-
-    // AlchemyAI: a group of another organization could be linked before the
-    // write was scoped (updateIntegrationGroup)
-    return integrations.map((integration) =>
-      integration.customer && integration.customer.orgId !== org
-        ? { ...integration, customer: null }
-        : integration
-    );
   }
 
   private async latestPostsFor(

@@ -1,5 +1,4 @@
 import { TweetV2, TwitterApi } from 'twitter-api-v2';
-import { beforeProviderRequest } from '@gitroom/nestjs-libraries/platform/platform.gate';
 import { createHmac, randomBytes } from 'crypto';
 import { parseFragment } from 'parse5';
 import {
@@ -338,7 +337,6 @@ export class XProvider extends SocialAbstract implements SocialProvider {
       +fields.likesAmount
     ) {
       await timer(2000);
-      await beforeProviderRequest(); // AlchemyAI
       await client.v2.retweet(integration.internalId, id);
       return true;
     }
@@ -371,7 +369,6 @@ export class XProvider extends SocialAbstract implements SocialProvider {
       data: { id },
     } = await client.v2.me();
 
-    await beforeProviderRequest(); // AlchemyAI
     try {
       await client.v2.retweet(id, postId);
     } catch (err) {
@@ -426,7 +423,6 @@ export class XProvider extends SocialAbstract implements SocialProvider {
       await timer(2000);
 
       const plugText = stripHtmlValidation('normal', fields.post, true);
-      await beforeProviderRequest(); // AlchemyAI
       await client.v2.tweet({
         text: this.stripLinks() ? removeLinks(plugText) : plugText,
         reply: { in_reply_to_tweet_id: id },

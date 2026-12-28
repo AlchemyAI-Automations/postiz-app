@@ -61,8 +61,7 @@ import { GetOrgActivityDto } from '@gitroom/nestjs-libraries/dtos/analytics/get.
 import { ResetCreditsDto } from '@gitroom/nestjs-libraries/dtos/billing/reset.credits.dto';
 import { SubscriptionService } from '@gitroom/nestjs-libraries/database/prisma/subscriptions/subscription.service';
 import dayjs from 'dayjs';
-import { connectionState } from '@gitroom/nestjs-libraries/platform/platform.connection.state';
-import { PlatformNotFoundFilter } from '@gitroom/backend/public-api/platform/platform.exception.filter';
+import { PlatformNotFoundFilter } from '@gitroom/backend/public-api/platform/platform.controller';
 import { preparePublicPost } from '@gitroom/backend/public-api/platform/platform.prepare.post';
 
 @ApiTags('Public API')
@@ -305,16 +304,17 @@ export class PublicIntegrationsController {
         identifier: integration.providerIdentifier,
         picture: integration.picture,
         disabled: integration.disabled,
-        // AlchemyAI: refreshNeeded, inBetweenSteps and tokenExpiration
-        ...connectionState(
-          integration,
+        // AlchemyAI: whether it can publish
+        refreshNeeded: integration.refreshNeeded,
+        inBetweenSteps:
+          integration.inBetweenSteps ||
           this._integrationService.needsPageSelection(
             integration,
             this._integrationManager.getSocialIntegration(
               integration.providerIdentifier
             )
-          )
-        ),
+          ),
+        tokenExpiration: integration.tokenExpiration,
         profile: integration.profile,
         customer: integration.customer
           ? {

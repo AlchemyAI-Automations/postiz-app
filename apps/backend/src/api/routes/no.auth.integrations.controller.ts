@@ -30,7 +30,7 @@ import { getSsrfSafeDispatcher } from '@gitroom/nestjs-libraries/dtos/webhooks/s
 import { ThrottlerRealIpGuard } from '@gitroom/nestjs-libraries/throttler/throttler.provider';
 import { PermissionsService } from '@gitroom/backend/services/auth/permissions/permissions.service';
 import { redactForClient } from '@gitroom/nestjs-libraries/platform/platform.post.error';
-import { markWrongAccount } from '@gitroom/nestjs-libraries/platform/platform.gate';
+import { markWrongAccount } from '@gitroom/nestjs-libraries/platform/platform.connecting';
 import { PlatformConnectInterceptor } from '@gitroom/backend/public-api/platform/platform.connect.interceptor';
 
 @ApiTags('Integrations')
