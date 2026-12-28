@@ -7,6 +7,7 @@ import {
   Post,
   UseFilters,
   UseGuards,
+  UseInterceptors,
 } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
 import { ioRedis } from '@gitroom/nestjs-libraries/redis/redis.service';
@@ -28,6 +29,7 @@ import { OrganizationService } from '@gitroom/nestjs-libraries/database/prisma/o
 import { getSsrfSafeDispatcher } from '@gitroom/nestjs-libraries/dtos/webhooks/ssrf.safe.dispatcher';
 import { ThrottlerRealIpGuard } from '@gitroom/nestjs-libraries/throttler/throttler.provider';
 import { PermissionsService } from '@gitroom/backend/services/auth/permissions/permissions.service';
+import { PlatformConnectInterceptor } from '@gitroom/backend/public-api/platform/platform.connect.interceptor';
 
 @ApiTags('Integrations')
 @Controller('/integrations')
@@ -48,6 +50,7 @@ export class NoAuthIntegrationsController {
   @Post('/social-connect/:integration')
   @CheckPolicies([AuthorizationActions.Create, Sections.CHANNEL])
   @UseFilters(new NotEnoughScopesFilter())
+  @UseInterceptors(PlatformConnectInterceptor) // AlchemyAI: back to Creatia
   async connectSocialMedia(
     @Param('integration') integration: string,
     @Body() body: ConnectIntegrationDto

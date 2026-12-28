@@ -68,7 +68,8 @@ export const ContinueIntegration: FC<{
     }
     if (provider === 'x') {
       return {
-        state: searchParams.oauth_token || '',
+        // AlchemyAI: X sends `denied` instead when the person cancels
+        state: searchParams.oauth_token || searchParams.denied || '',
         code: searchParams.oauth_verifier || '',
         refresh: searchParams.refresh || '',
       };
@@ -165,7 +166,16 @@ export const ContinueIntegration: FC<{
         pages,
         returnURL,
         extensionToken,
+        platformRedirect,
       } = await data.json();
+
+      // AlchemyAI: a connection started by Creatia goes back to it, with the
+      // result (or the error) already in the address
+      if (platformRedirect) {
+        window.location.replace(platformRedirect);
+        return;
+      }
+
       const onboarding = resOnboarding || searchParams.onboarding === 'true';
 
       // Store refresh token in extension for background cookie refresh
