@@ -134,5 +134,5 @@ serve_all() {
     node -e 'Promise.all([3000, 3002, 3100, 3102, 3200, 3202, 3300].map((p) => fetch(`http://127.0.0.1:${p}/${p % 100 ? "health/status" : ""}`))).then((r) => process.exit(r.every((x) => x.ok) ? 0 : 1)).catch(() => process.exit(1))' && { echo 'every instance is up'; return 0; }
     sleep 1
   done
-  tail -30 /tmp/*-backend.log /tmp/*-orchestrator.log /tmp/temporal.log; return 1
+  tail -n 30 /tmp/*-backend.log /tmp/*-orchestrator.log /tmp/temporal.log; return 1
 }
