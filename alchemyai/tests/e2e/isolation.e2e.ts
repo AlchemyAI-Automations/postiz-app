@@ -205,7 +205,6 @@ describe('every route with an id', () => {
     'PUT /integrations/{id}/plugs/{plugId}/active': [`/integrations/${a.x}/plugs/${a.plug}/active`, { active: false }],
     'PUT /groups/{id}': [`/groups/${a.group}`, { name: 'Renamed' }],
     'GET /posts/{id}': [`/posts/${a.post}`],
-    'PUT /posts/{id}/date': [`/posts/${a.post}/date`, { date: inSeconds(9000) }],
     'GET /posts/{id}/statistics': [`/posts/${a.post}/statistics`],
     'GET /posts/{id}/release-url': [`/posts/${a.post}/release-url`],
     'GET /posts/{id}/comments': [`/posts/${a.post}/comments`],

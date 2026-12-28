@@ -261,7 +261,7 @@ describe('connecting', () => {
     await call('POST', `${API}/integrations/${page}/disable`, { org: one });
     const { integrationId } = await comeBack((await authorize(one)).body.url);
     await confirm(one, integrationId);
-    // it takes no posts until it has its page, and the ones that it has are kept
+    // it takes no posts until it has its page, whatever the route
     const body = makePost(integrationId, 'Too early', settingsOf.facebook, { type: 'schedule', date: inSeconds(9000) });
     for (const route of ['/posts/validate', '/posts']) {
       expect([route, (await call('POST', API + route, { org: one, body })).status]).toEqual([route, 400]);
@@ -269,10 +269,18 @@ describe('connecting', () => {
     const draft = await prisma.post.create({
       data: { organizationId: one, integrationId, state: 'DRAFT', content: 'x', group: 'early', publishDate: new Date() },
     });
+    expect((await call('PUT', `${API}/posts/${draft.id}/status`, { org: one, body: { status: 'schedule' } })).status).toBe(400);
+    // if it has them, they are not the ones of the other channel
+    const rows = () => Promise.all([
+      prisma.integration.findMany({ where: { id: { in: [integrationId, page] } }, orderBy: { id: 'asc' } }),
+      prisma.post.findMany({ where: { organizationId: one } }),
+    ]);
+    const before = await rows();
+    expect(await choose(integrationId, 'page-1')).toMatchObject({ status: 409, body: { code: 'channel_has_posts' } });
+    expect(await rows()).toEqual(before);
+    expect((await call('DELETE', `${API}/posts/${draft.id}`, { org: one })).status).toBe(200);
     expect((await choose(integrationId, 'page-1')).body).toMatchObject({ id: page, disabled: true });
     expect((await call('GET', `${API}/integrations/${integrationId}`, { org: one })).status).toBe(404);
-    expect(await prisma.post.findUnique({ where: { id: draft.id } })).toMatchObject({ integrationId: page, deletedAt: null });
-    await prisma.post.delete({ where: { id: draft.id } });
     await call('POST', `${API}/integrations/${page}/enable`, { org: one });
   });
 
@@ -293,6 +301,16 @@ describe('connecting', () => {
         : undefined
     );
     expect(await choose(integrationId, 'ig-of-page-1')).toMatchObject({ status: 400, body: { code: 'network_error' } });
+    // nor an account that comes without an id
+    const nameless = networks.on(({ path }) =>
+      path.endsWith('/me/accounts')
+        ? { body: { data: [{ id: 'page-1', access_token: secrets.facebookPageToken, name: 'x', instagram_business_account: {} }] } }
+        : undefined
+    );
+    const { options } = (await call('GET', `${API}/integrations/${integrationId}/options`, { org: one })).body;
+    expect(options.map((option: any) => option.id)).not.toContain('undefined');
+    expect((await choose(integrationId, 'undefined')).status).toBe(404);
+    nameless();
     expect(await channel(integrationId)).toMatchObject({ inBetweenSteps: true, internalId: expect.stringMatching(/^pending:/) });
     release();
     expect((await choose(integrationId, 'ig-of-page-1')).body).toMatchObject({ internalId: 'ig-of-page-1', inBetweenSteps: false });
@@ -330,13 +348,19 @@ describe('connecting', () => {
     expect([renewed.includes(blogTwo), renewed.includes(id)]).toEqual([true, false]);
     networks.on(({ host }) => (host === 'feeds.fake.test' ? { body: rss('https://example.com/unconfirmed') } : undefined));
     const autopost = { ...feed, active: true };
-    expect((await call('POST', `${API}/autoposts`, { org: two, body: { ...autopost, integrations: [{ id }] } })).status).toBe(404);
+    // the same for one that was confirmed and has no page yet
+    const { integrationId: waiting } = await comeBack((await authorize(two)).body.url);
+    await confirm(two, waiting);
+    for (const unfinished of [id, waiting]) {
+      expect((await call('POST', `${API}/autoposts`, { org: two, body: { ...autopost, integrations: [{ id: unfinished }] } })).status).toBe(404);
+    }
     const everywhere = await call('POST', `${API}/autoposts`, { org: two, body: autopost });
     const drafts = () => prisma.post.findMany({ where: { organizationId: two, content: { contains: 'example.com/unconfirmed' } } });
     await until('the draft of the feed', async () => (await drafts()).length);
     await sleep(2000);
     expect((await drafts()).map((post) => post.integrationId)).toEqual([blogTwo]);
     await call('DELETE', `${API}/autoposts/${everywhere.body.id}`, { org: two });
+    await call('DELETE', `${API}/integrations/${waiting}`, { org: two });
 
     await prisma.platformUnconfirmedChannel.update({ where: { integrationId: id }, data: { createdAt: new Date(Date.now() - 25 * 3600 * 1000) } });
     expect((await confirm(two, id)).body.code).toBe('state_mismatch');

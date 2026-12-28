@@ -1,7 +1,6 @@
 // How the posts go out: the ones of the live organization and the ones of the
 // clients of Creatia, with the same engine. And what Creatia does with it: hear
 // about the changes, move a post and pause a client.
-import { Client } from 'pg';
 import {
   accountOn,
   allowToPublish,
@@ -24,7 +23,6 @@ import {
   sleep,
   tearDown,
   until,
-  whileTemporalHangs,
   withPicture,
 } from './support';
 
@@ -35,6 +33,12 @@ const later = (seconds: number) => ({ type: 'schedule', date: inSeconds(seconds)
 const put = (org: string, id: string, what: string, body: object) =>
   call('PUT', `${API}/posts/${id}/${what}`, { org, body });
 const newPosts = () => prisma.post.count();
+// PLATFORM_API.md, "Moving a post"
+const move = async (id: string, body: object) => {
+  expect(await call('DELETE', `${API}/posts/${id}`, { org: client })).toMatchObject({ status: 200, body: { id } });
+  expect((await call('DELETE', `${API}/posts/${id}`, { org: client })).status).toBe(404);
+  return create(client, body);
+};
 
 beforeAll(async () => {
   await setUp();
@@ -155,69 +159,23 @@ it('a rejection says why, and an attachment that is lost is never left out in si
   expect(networks.published('lost picture')).toEqual([]);
 });
 
-describe('a new date', () => {
-  it('moves a scheduled post, that goes out once and keeps repeating', async () => {
-    const id = await create(client, withPicture(channels.facebook, 'facebook', 'moved', { ...later(3600), inter: 7 }));
-    // editing it does not take the repetition away
-    expect((await put(client, id, 'settings', { settings: { url: '' } })).status).toBe(200);
-    expect((await put(client, id, 'attachments', { attachments: [] })).status).toBe(200);
-    expect((await put(client, id, 'date', { date: inSeconds(1800) })).body).toMatchObject({ id, state: 'QUEUE' });
-    expect((await put(client, id, 'date', { date: inSeconds(5) })).body.state).toBe('QUEUE');
-    expect(await inState(id, 'PUBLISHED', client)).toMatchObject({ intervalInDays: 7 });
+it('a post is moved by deleting it and creating it again', async () => {
+  const at = (seconds: number) => withPicture(channels.facebook, 'facebook', 'moved', { ...later(seconds), inter: 7 });
+  const id = await create(client, at(20));
+  // editing it does not take the repetition away
+  expect((await put(client, id, 'settings', { settings: { url: '' } })).status).toBe(200);
+  expect((await put(client, id, 'attachments', { attachments: [] })).status).toBe(200);
+  expect((await getPost(id, client)).intervalInDays).toBe(7);
 
-    // it already went out
-    expect(await put(client, id, 'date', { date: inSeconds(5) })).toMatchObject({ status: 409, body: { code: 'republish_required' } });
-    expect((await put(client, id, 'date', { date: 'tomorrow', republish: true })).status).toBe(400);
-    await sleep(5000);
-    expect(networks.published('moved')).toHaveLength(1);
-    expect((await put(client, id, 'date', { date: inSeconds(3), republish: true })).status).toBe(200);
-    await until('the second time', () => networks.published('moved').length === 2);
-    await inState(id, 'PUBLISHED', client);
-  });
+  const moved = await move(id, at(5));
+  expect(moved).not.toBe(id);
+  expect(await inState(moved, 'PUBLISHED', client)).toMatchObject({ intervalInDays: 7 });
+  await sleep(25_000); // the date of before passes
+  expect(networks.published('moved')).toHaveLength(1);
 
-  it('is one at a time, and only when Temporal confirms it', async () => {
-    const date = inSeconds(150);
-    const held = await create(client, makePost(channels.facebook, 'held up', settingsOf.facebook, { type: 'schedule', date }));
-    const away = await create(client, makePost(channels.facebook, 'taken away', settingsOf.facebook, later(150)));
-    expect((await put(client, away, 'date', { date: inSeconds(7200) })).status).toBe(200);
-    await whileTemporalHangs(async () => {
-      const first = put(client, held, 'date', { date: inSeconds(7200) });
-      await sleep(1500);
-      expect(await put(client, held, 'date', { date: inSeconds(1) })).toMatchObject({ status: 409, body: { code: 'post_changed' } });
-      expect((await first).status).toBe(503);
-    });
-
-    // it goes out at the date of before, by the workflow of before
-    const { publishDate } = await getPost(held, client);
-    expect(new Date(publishDate).getTime()).toBe(new Date(date).getTime());
-    await inState(held, 'PUBLISHED', client, 200);
-    await sleep(5000);
-    expect(networks.published('held up')).toHaveLength(1);
-    expect(networks.published('taken away')).toEqual([]);
-  });
-
-  it('is refused when the post is going out, or went out meanwhile', async () => {
-    const soon = await create(client, makePost(channels.facebook, 'soon', settingsOf.facebook, later(100)));
-    const refused = { status: 409, body: { code: 'post_changed' } };
-    expect(await put(client, soon, 'date', { date: inSeconds(3600) })).toMatchObject(refused);
-    expect(await put(client, soon, 'date', { date: inSeconds(3600), republish: true })).toMatchObject(refused);
-
-    // the worker writes its result between the reading and the writing
-    const raced = await create(client, makePost(channels.facebook, 'raced', settingsOf.facebook, later(3600)));
-    const worker = new Client({ connectionString: process.env.DATABASE_URL });
-    await worker.connect();
-    await worker.query('begin');
-    await worker.query(`update "Post" set state = 'PUBLISHED', "releaseURL" = 'https://live' where id = $1`, [raced]);
-    const answer = put(client, raced, 'date', { date: inSeconds(5) });
-    await sleep(2000);
-    await worker.query('commit');
-    await worker.end();
-    expect(await answer).toMatchObject(refused);
-    expect(await getPost(raced, client)).toMatchObject({ state: 'PUBLISHED', releaseURL: 'https://live' });
-    await call('DELETE', `${API}/posts/${soon}`, { org: client });
-    await sleep(8000);
-    expect(networks.published('raced')).toEqual([]);
-  });
+  // one that already went out and repeats, the same
+  await inState(await move(moved, at(5)), 'PUBLISHED', client);
+  expect(networks.published('moved')).toHaveLength(2);
 });
 
 it('a body that would publish something else is refused before anything is written', async () => {
@@ -269,7 +227,8 @@ it('a client is paused by turning its channels off, and goes on when they are ba
 
   // the one that repeats stopped: it goes on from the date that it is given
   const next = inSeconds(24 * 3600);
-  expect((await put(client, daily, 'date', { date: next, republish: true })).body).toMatchObject({ state: 'QUEUE', publishDate: next, intervalInDays: 1 });
+  const again = await move(daily, makePost(channels.facebook, 'paused daily', settingsOf.facebook, { type: 'schedule', date: next, inter: 1 }));
+  expect(await getPost(again, client)).toMatchObject({ state: 'QUEUE', publishDate: next, intervalInDays: 1 });
 });
 
 describe('the changes', () => {
