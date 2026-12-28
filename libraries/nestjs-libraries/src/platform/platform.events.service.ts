@@ -1,18 +1,17 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { Integration } from '@prisma/client';
-import { createHmac, randomUUID } from 'crypto';
-import { TemporalService } from 'nestjs-temporal-core';
-import { TypedSearchAttributes } from '@temporalio/common';
-import { organizationId } from '@gitroom/nestjs-libraries/temporal/temporal.search.attribute';
+import { PlatformEvent as PlatformEventRow } from '@prisma/client';
+import { createHmac } from 'crypto';
+import { PrismaRepository } from '@gitroom/nestjs-libraries/database/prisma/prisma.service';
 import { PlatformPostsRepository } from '@gitroom/nestjs-libraries/platform/platform.posts.repository';
-import { PlatformOrganizationsRepository } from '@gitroom/nestjs-libraries/platform/platform.organizations.repository';
 import {
   PostErrorCode,
   redactForClient,
 } from '@gitroom/nestjs-libraries/platform/platform.post.error';
+import { isEventsEnabled } from '@gitroom/nestjs-libraries/platform/platform.transition';
 
 export type PlatformEvent = {
   id: string;
+  version: number;
   type: 'post.published' | 'post.failed' | 'channel.reconnect_needed';
   occurredAt: string;
   orgId: string;
@@ -28,6 +27,13 @@ export type PlatformEvent = {
   publishDate: string | null;
 };
 
+const LEASE_MS = 60_000;
+const FIRST_RETRY_MS = 10_000;
+const MAX_RETRY_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const EXPIRE_MS = 14 * DAY_MS;
+const KEEP_MS = 30 * DAY_MS;
+
 export const signPlatformEvent = (
   secret: string,
   timestamp: string,
@@ -37,154 +43,227 @@ export const signPlatformEvent = (
     .update(`${timestamp}.${body}`)
     .digest('hex')}`;
 
-// Tells Creatia what happened, so it never has to poll. One event at a time
-// per post and per channel: a newer one replaces the one that could not be
-// delivered yet, because only the last state matters.
+// Sends the rows of PlatformEvent to Creatia, until it answers or two weeks
+// pass. The rows are written with the change they tell about
+// (platform.transition.ts), so nothing is lost if this is not running. Several
+// processes can run it: whoever moves `nextAttemptAt` first sends the event.
 @Injectable()
 export class PlatformEventsService {
   private readonly _logger = new Logger(PlatformEventsService.name);
+  private _prunedAt = 0;
 
   constructor(
-    private _posts: PlatformPostsRepository,
-    private _organizations: PlatformOrganizationsRepository,
-    private _temporalService: TemporalService
+    private _events: PrismaRepository<'platformEvent'>,
+    private _integration: PrismaRepository<'integration'>,
+    private _posts: PlatformPostsRepository
   ) {
     if (!process.env.CREATIA_EVENTS_URL !== !process.env.CREATIA_EVENTS_SECRET) {
       this._logger.error(
-        'CREATIA_EVENTS_URL and CREATIA_EVENTS_SECRET go together: no event is sent until both are set'
+        'CREATIA_EVENTS_URL and CREATIA_EVENTS_SECRET go together: no event is written until both are set'
       );
     }
   }
 
-  private isEnabled() {
-    return !!process.env.CREATIA_EVENTS_URL && !!process.env.CREATIA_EVENTS_SECRET;
-  }
-
-  // Called after a workflow writes the result of a post. The post is already
-  // published (or failed) here: a problem with the event must never reach the
-  // workflow, which would take it as a problem with the post.
-  async postChanged(postId: string) {
-    if (!this.isEnabled()) {
+  async dispatch() {
+    if (!isEventsEnabled()) {
       return;
     }
 
+    await this.prune();
+    const due = await this._events.model.platformEvent.findMany({
+      where: {
+        deliveredAt: null,
+        supersededAt: null,
+        expiredAt: null,
+        nextAttemptAt: { lte: new Date() },
+      },
+      orderBy: { sequence: 'asc' },
+      take: 20,
+    });
+    await Promise.all(due.map((event) => this.process(event)));
+  }
+
+  private async process(event: PlatformEventRow) {
     try {
-      const post = await this._posts.getForEvent(postId);
-      if (!post || (post.state !== 'PUBLISHED' && post.state !== 'ERROR')) {
+      if (event.createdAt.getTime() < Date.now() - EXPIRE_MS) {
+        this._logger.error(`Event ${event.id} (${event.type}) expired undelivered`);
+        await this.close(event.id, { expiredAt: new Date() });
         return;
       }
 
-      await this.enqueue(`post_${post.id}`, {
-        type: post.state === 'PUBLISHED' ? 'post.published' : 'post.failed',
-        orgId: post.orgId,
-        externalId: post.externalId,
-        integrationId: post.integration.id,
-        integration: post.integration.identifier,
-        postId: post.id,
-        group: post.group,
-        state: post.state,
-        error: post.error,
-        errorCode: post.errorCode,
-        releaseURL: post.releaseURL,
-        publishDate: post.publishDate.toISOString(),
+      // Only the last state of a post or channel matters
+      const newer = await this._events.model.platformEvent.findFirst({
+        where: {
+          sequence: { gt: event.sequence },
+          ...(event.postId
+            ? { postId: event.postId }
+            : { integrationId: event.integrationId }),
+        },
+        select: { id: true },
       });
+      if (newer) {
+        await this.close(event.id, { supersededAt: new Date() });
+        return;
+      }
+
+      const attempts = event.attempts + 1;
+      const { count } = await this._events.model.platformEvent.updateMany({
+        where: {
+          id: event.id,
+          nextAttemptAt: event.nextAttemptAt,
+          deliveredAt: null,
+          supersededAt: null,
+        },
+        data: { nextAttemptAt: new Date(Date.now() + LEASE_MS), attempts },
+      });
+      if (!count) {
+        return;
+      }
+
+      const current = await this.describe(event);
+      if (!current) {
+        await this.close(event.id, { supersededAt: new Date() });
+        return;
+      }
+
+      // written before the first attempt, so every repetition says the same
+      const body = event.payload || JSON.stringify(current);
+      if (!event.payload) {
+        await this.close(event.id, { payload: body });
+      }
+
+      try {
+        await this.send(event, body);
+      } catch (err) {
+        await this.close(event.id, {
+          lastError: redactForClient(String((err as Error)?.message || err)),
+          nextAttemptAt: new Date(
+            Date.now() +
+              Math.min(FIRST_RETRY_MS * 2 ** (attempts - 1), MAX_RETRY_MS)
+          ),
+        });
+        return;
+      }
+      await this.close(event.id, { deliveredAt: new Date(), lastError: null });
     } catch (err) {
-      this.logFailure(`post ${postId}`, err);
+      this._logger.error(
+        `Could not process the event ${event.id}: ${redactForClient(
+          String((err as Error)?.message || err)
+        )}`
+      );
     }
   }
 
-  async channelNeedsReconnection(
-    orgId: string,
-    integration: Pick<Integration, 'id' | 'providerIdentifier'>,
-    cause = ''
-  ) {
-    if (!this.isEnabled()) {
-      return;
-    }
-
-    try {
-      const organization = await this._organizations.get(orgId);
-
-      await this.enqueue(`channel_${integration.id}`, {
-        type: 'channel.reconnect_needed',
-        orgId,
-        externalId: organization?.externalId || null,
-        integrationId: integration.id,
-        integration: integration.providerIdentifier,
-        postId: null,
-        group: null,
-        state: 'RECONNECT_NEEDED',
-        error: cause ? redactForClient(cause) : null,
-        errorCode: 'channel_reconnect_needed',
-        releaseURL: null,
-        publishDate: null,
-      });
-    } catch (err) {
-      this.logFailure(`channel ${integration.id}`, err);
-    }
+  private close(id: string, data: Partial<PlatformEventRow>) {
+    return this._events.model.platformEvent.update({ where: { id }, data });
   }
 
-  private logFailure(subject: string, err: unknown) {
-    this._logger.error(
-      `Could not queue the event of ${subject}: ${redactForClient(
-        String((err as Error)?.message || err)
-      )}`
-    );
-  }
+  // Null when it is not true anymore: the channel was connected again, or the
+  // post was scheduled again and will have another result
+  private async describe(event: PlatformEventRow): Promise<PlatformEvent | null> {
+    const base = {
+      id: event.id,
+      version: event.sequence,
+      occurredAt: event.createdAt.toISOString(),
+    };
 
-  private async enqueue(
-    subject: string,
-    event: Omit<PlatformEvent, 'id' | 'occurredAt'>
-  ) {
-    await this._temporalService.client
-      .getRawClient()
-      ?.workflow.start('platformEventWorkflowV1', {
-        workflowId: `platform_event_${subject}`,
-        taskQueue: 'main',
-        workflowIdConflictPolicy: 'TERMINATE_EXISTING',
-        args: [
-          {
-            id: randomUUID(),
-            occurredAt: new Date().toISOString(),
-            ...event,
-          } satisfies PlatformEvent,
-        ],
-        // Without the postId attribute: deleting or rescheduling a post
-        // terminates every running workflow that has it
-        typedSearchAttributes: new TypedSearchAttributes([
-          { key: organizationId, value: event.orgId },
-        ]),
-      });
-  }
-
-  // Runs in an activity, which repeats it until Creatia answers 2xx. Every
-  // attempt is signed again, so the receiver can refuse old timestamps.
-  async deliver(event: PlatformEvent) {
-    const url = process.env.CREATIA_EVENTS_URL;
-    const secret = process.env.CREATIA_EVENTS_SECRET;
-    if (!url || !secret) {
-      return;
+    if (event.postId) {
+      const post = await this._posts.getForEvent(event.postId);
+      const state = event.type === 'post.published' ? 'PUBLISHED' : 'ERROR';
+      return post?.state !== state
+        ? null
+        : {
+            ...base,
+            type: event.type as PlatformEvent['type'],
+            orgId: post.orgId,
+            externalId: post.externalId,
+            integrationId: post.integration.id,
+            integration: post.integration.identifier,
+            postId: post.id,
+            group: post.group,
+            state,
+            error: post.error,
+            errorCode: post.errorCode,
+            releaseURL: post.releaseURL,
+            publishDate: post.publishDate.toISOString(),
+          };
     }
 
-    const body = JSON.stringify(event);
+    const channel = await this._integration.model.integration.findUnique({
+      where: { id: event.integrationId! },
+      select: {
+        id: true,
+        providerIdentifier: true,
+        organizationId: true,
+        deletedAt: true,
+        refreshNeeded: true,
+        inBetweenSteps: true,
+        organization: { select: { platform: { select: { externalId: true } } } },
+      },
+    });
+    return !channel ||
+      channel.deletedAt ||
+      (!channel.refreshNeeded && !channel.inBetweenSteps)
+      ? null
+      : {
+          ...base,
+          type: 'channel.reconnect_needed',
+          orgId: channel.organizationId,
+          externalId: channel.organization.platform?.externalId || null,
+          integrationId: channel.id,
+          integration: channel.providerIdentifier,
+          postId: null,
+          group: null,
+          state: 'RECONNECT_NEEDED',
+          error: 'The channel has to be connected again',
+          errorCode: 'channel_reconnect_needed',
+          releaseURL: null,
+          publishDate: null,
+        };
+  }
+
+  // Every attempt is signed again, so the receiver can refuse old timestamps
+  private async send(event: PlatformEventRow, body: string) {
     const timestamp = String(Math.floor(Date.now() / 1000));
-    const response = await fetch(url, {
+    const response = await fetch(process.env.CREATIA_EVENTS_URL!, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'X-Postiz-Event': event.type,
         'X-Postiz-Event-Id': event.id,
         'X-Postiz-Timestamp': timestamp,
-        'X-Postiz-Signature': signPlatformEvent(secret, timestamp, body),
+        'X-Postiz-Signature': signPlatformEvent(
+          process.env.CREATIA_EVENTS_SECRET!,
+          timestamp,
+          body
+        ),
       },
       body,
       // the events go to the configured address and nowhere else
       redirect: 'manual',
       signal: AbortSignal.timeout(15000),
     });
+    await response.body?.cancel();
 
     if (!response.ok) {
       throw new Error(`The events receiver answered ${response.status}`);
     }
+  }
+
+  private async prune() {
+    if (Date.now() - this._prunedAt < DAY_MS / 24) {
+      return;
+    }
+    this._prunedAt = Date.now();
+    const before = new Date(Date.now() - KEEP_MS);
+    await this._events.model.platformEvent.deleteMany({
+      where: {
+        OR: [
+          { deliveredAt: { lt: before } },
+          { supersededAt: { lt: before } },
+          { expiredAt: { lt: before } },
+        ],
+      },
+    });
   }
 }
