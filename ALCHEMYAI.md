@@ -77,7 +77,7 @@ Al sincronizar con upstream, además de conservar la tabla:
 
 ## Verificar
 
-`offload fork` corre todo en la DGX, en un contenedor sin red que se borra al terminar. Tarda unos 12 minutos:
+`offload fork` corre todo en la DGX, en un contenedor sin red que se borra al terminar. Tarda unos 10 minutos:
 
 | Paso | Qué prueba |
 |---|---|
