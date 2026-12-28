@@ -45,11 +45,25 @@ model Organization {
   webhooks            Webhooks[]
   oauthApp            OAuthApp[]
   oauthAuthorizations OAuthAuthorization[]
+  platform            PlatformOrganization?
 
   @@index([apiKey])
   @@index([streakSince])
   @@index([paymentId])
   @@index([deletedAt])
+}
+
+// AlchemyAI: an organization created by Creatia through the platform API
+// (alchemyai/PLATFORM_API.md). A table of its own: `prisma db push` only adds
+// it, a unique column on Organization would stop the deploy with a data loss
+// warning
+model PlatformOrganization {
+  organizationId String       @id
+  externalId     String       @unique
+  pausedAt       DateTime?
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+  organization   Organization @relation(fields: [organizationId], references: [id])
 }
 
 model Tags {
