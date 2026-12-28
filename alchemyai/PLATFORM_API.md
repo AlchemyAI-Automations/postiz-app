@@ -264,7 +264,7 @@ Any other parameter that `redirectUrl` already had is kept. Loading the callback
 | `organization_paused` | It was paused meanwhile |
 | `connect_failed` | Anything else, `message` says what |
 
-Errors of the request itself: 400 `redirect_not_allowed`, `network_not_available`, `network_not_configured`, `wrong_connection_type`; 404 when `refresh` is not a channel of the organization; 409 `organization_paused`.
+Errors of the request itself: 400 `redirect_not_allowed`, `network_not_available`, `network_not_configured`, `wrong_connection_type`; 404 when `refresh` is not a channel of the organization; 409 `organization_paused`; 402 `plan_limit` when the instance has Stripe and the plan of the organization has no room for another channel (never when connecting again).
 
 A link is one record in Redis: the organization, the network, the account to connect again and the `state` of Creatia, under a random value of 43 characters. It is never written over, it lasts an hour, and the first callback takes it out before anything else happens, a cancellation included. The callback of another network does not get it. X makes its own value, the token of OAuth 1.
 
