@@ -6,12 +6,9 @@
 #   ./deploy.sh <sha>        despliega una imagen concreta (ghcr ...:<sha>)
 #   FORCE=1 ./deploy.sh      despliega aunque haya posts vencidos en cola
 # Rollback: ./deploy.sh rollback-<AAAAMMDD-HHMMSS>  (imagen local postiz-app:rollback-*)
-#   Vuelve solo el codigo. La base se queda como esta: el esquema nuevo solo agrega, y la imagen anterior corre
-#   encima sin sincronizarlo. No se restaura ningun respaldo.
-# Restaurar la base (ultimo recurso, se pierde lo escrito despues del respaldo):
-#   RESTORE_DB=si-pierdo-lo-posterior ./deploy.sh restore-db backups/postiz-db-<fecha>.sql.gz
-#   Detiene Postiz, restaura, y antes de poder arrancar los workers marca como publicado lo que ya salio, para que
-#   ningun post salga dos veces. Deja Postiz apagado; se levanta con ./deploy.sh <imagen>.
+#   Vuelve solo el codigo. La base se queda como esta: el esquema nuevo solo agrega tablas, y la imagen anterior corre
+#   encima sin sincronizarlo. Se niega si un cliente de Creatia tiene publicaciones pendientes. No restaura respaldos:
+#   ver «Restaurar la base» en ALCHEMYAI.md.
 # Revision: ./deploy.sh audit
 #   Solo lee. Lista lo que ya cruza de una organizacion a otra, o que esta version deja de publicar.
 set -euo pipefail
@@ -26,71 +23,58 @@ psql_postiz() { docker exec "$DB" psql -U alchemyai -d postiz -At -c "$1"; }
 
 if [ "$TARGET" = audit ]; then
   audit() { # titulo, consulta
-    local rows; rows=$(docker exec "$DB" psql -U alchemyai -d postiz -At -F '  ' -v ON_ERROR_STOP=1 -c 'SET default_transaction_read_only = on' -c "$2" | grep -vx SET || true)
+    local rows
+    rows=$(docker exec -e PGOPTIONS='-c default_transaction_read_only=on' "$DB" psql -U alchemyai -d postiz -At -F '  ' -v ON_ERROR_STOP=1 -c "$2") ||
+      { log "la consulta fallo, no se sabe: $1"; exit 1; }
     if [ -n "$rows" ]; then echo "$1:"; echo "$rows" | sed 's/^/  /'; else echo "$1: nada"; fi
   }
   audit 'Webhooks con canales de otra organizacion (ya no se llaman hasta guardarlos otra vez)' \
     'SELECT w.id, w."organizationId", i.id FROM "Webhooks" w JOIN "IntegrationsWebhooks" x ON x."webhookId" = w.id JOIN "Integration" i ON i.id = x."integrationId" WHERE w."deletedAt" IS NULL AND i."organizationId" <> w."organizationId"'
   audit 'Canales en un grupo de otra organizacion (el grupo deja de verse)' \
     'SELECT i.id, i."organizationId", c.id FROM "Integration" i JOIN "Customer" c ON c.id = i."customerId" WHERE i."deletedAt" IS NULL AND c."orgId" <> i."organizationId"'
-  audit 'Posts en cola con medios de otra organizacion (fallan al salir)' \
+  audit 'Posts en cola con el id de un medio de otra organizacion (sale el archivo que ya dice el post, no el de ese medio)' \
     'SELECT p.id, p."organizationId", m.id FROM "Post" p JOIN "Media" m ON m."organizationId" <> p."organizationId" AND strpos(p.image, m.id) > 0 WHERE p.state = '"'QUEUE'"' AND p."deletedAt" IS NULL'
-  audit 'Posts en cola de un canal borrado (fallan al salir)' \
-    'SELECT p.id, p."organizationId", p."publishDate" FROM "Post" p JOIN "Integration" i ON i.id = p."integrationId" WHERE p.state = '"'QUEUE'"' AND p."deletedAt" IS NULL AND i."deletedAt" IS NOT NULL'
   audit 'El mismo inicio de sesion en varias organizaciones (cada una renueva el suyo desde ahora)' \
     'SELECT "providerIdentifier", string_agg(DISTINCT "organizationId", '"', '"') FROM "Integration" WHERE "deletedAt" IS NULL AND "rootInternalId" IS NOT NULL GROUP BY "providerIdentifier", "rootInternalId" HAVING count(DISTINCT "organizationId") > 1'
   exit 0
 fi
 
-if [ "$TARGET" = restore-db ]; then
-  FILE=${2:-}
-  [ -s "$FILE" ] || { log "falta el respaldo: ./deploy.sh restore-db backups/postiz-db-<fecha>.sql.gz"; exit 1; }
-  if [ "${RESTORE_DB:-}" != si-pierdo-lo-posterior ]; then
-    log "ALTO: restaurar borra lo que se escribio despues del respaldo (posts, canales, organizaciones de Creatia)."
-    log "Para volver a la imagen anterior no hace falta: ./deploy.sh rollback-<fecha>."
-    log "Si de verdad es la base lo que hay que regresar: RESTORE_DB=si-pierdo-lo-posterior ./deploy.sh restore-db $FILE"
-    exit 1
+# Lo que no puede quedar a medias al cambiar de imagen. Se pregunta al principio, para no trabajar de balde, y otra
+# vez justo antes de cambiarla.
+nothing_pending() {
+  local overdue pending platform own=
+  platform=$(psql_postiz "SELECT to_regclass('\"PlatformPublication\"');")
+  # Posts vencidos en cola: al arrancar el worker saldrian todos de golpe. Los de Creatia no: tienen su limite de atraso.
+  [ -z "$platform" ] || own='AND "organizationId" NOT IN (SELECT "organizationId" FROM "PlatformOrganization")'
+  overdue=$(psql_postiz "SELECT count(*) FROM \"Post\" WHERE \"deletedAt\" IS NULL AND state='QUEUE' AND \"publishDate\" < now() - interval '5 minutes' $own;")
+  if [ "$overdue" != "0" ]; then
+    log "ALTO: $overdue posts vencidos en cola. Reprogramalos o cancelalos (ver incident_postiz_temporal_worker_race) o corre con FORCE=1."
+    [ "${FORCE:-0}" = 1 ] || return 1
   fi
-  gunzip -t "$FILE" || { log "el respaldo esta danado, no se toco nada"; exit 1; }
+  case "$TARGET" in rollback-*) [ -n "$platform" ] || return 0 ;; *) return 0 ;; esac
+  # La imagen anterior no conoce las publicaciones de Creatia: no las manda a su hora, y las vencidas las toma como
+  # propias sin saber si ya iban en camino.
+  pending=$(psql_postiz "SELECT count(*) FROM \"PlatformPublication\" p JOIN \"Post\" t ON t.id = p.\"postId\" WHERE p.open AND t.\"deletedAt\" IS NULL;")
+  if [ "$pending" != "0" ]; then
+    log "ALTO: $pending publicaciones pendientes de clientes de Creatia. La imagen anterior no las manda a su hora y puede repetir las que van en camino."
+    psql_postiz "SELECT '  ' || o.\"externalId\" || ': ' || count(*) || ', la primera ' || min(p.\"dueAt\") FROM \"PlatformPublication\" p JOIN \"Post\" t ON t.id = p.\"postId\" JOIN \"PlatformOrganization\" o ON o.\"organizationId\" = p.\"organizationId\" WHERE p.open AND t.\"deletedAt\" IS NULL GROUP BY o.\"externalId\" ORDER BY min(p.\"dueAt\");"
+    log "Pasalas a borrador (PUT /public/v1/posts/<id>/status con draft) y vuelve a intentar, o corre con FORCE=1."
+    [ "${FORCE:-0}" = 1 ] || return 1
+  fi
+}
 
-  # Nada publica mientras tanto, ni lo que ya estaba corriendo en Temporal
-  docker compose stop postiz
-  mkdir -p backups
-  docker exec "$DB" pg_dump -U alchemyai -d postiz --no-owner | gzip > "backups/postiz-db-$STAMP-antes-de-restaurar.sql.gz"
-  chmod 600 "backups/postiz-db-$STAMP-antes-de-restaurar.sql.gz"
-  log "lo que habia: backups/postiz-db-$STAMP-antes-de-restaurar.sql.gz"
+# Que contenedor atiende cada cola de Temporal: los workers se llaman <proceso>@<contenedor>
+polled_by() { # cola, contenedor
+  docker exec postiz-temporal sh -c "temporal task-queue describe --task-queue $1 --address \$(hostname -i):7233" 2>/dev/null | grep -q "@$2"
+}
+queues_of() { # contenedor
+  local queue
+  for queue in $(psql_postiz "SELECT DISTINCT lower(split_part(\"providerIdentifier\", '-', 1)) FROM \"Integration\" WHERE \"deletedAt\" IS NULL;"); do
+    if polled_by "$queue" "$1"; then echo "$queue"; fi
+  done
+}
 
-  # El respaldo se carga aparte: si falla, la base sigue como estaba
-  docker exec "$DB" psql -U alchemyai -d postgres -v ON_ERROR_STOP=1 -q \
-    -c "DROP DATABASE IF EXISTS postiz_restored" -c "CREATE DATABASE postiz_restored"
-  gunzip -c "$FILE" | docker exec -i "$DB" psql -U alchemyai -d postiz_restored -v ON_ERROR_STOP=1 -q > /dev/null
-
-  # Que paso con cada post desde el respaldo: esos resultados mandan sobre lo que diga el respaldo
-  docker exec "$DB" psql -U alchemyai -d postiz -v ON_ERROR_STOP=1 -q \
-    -c "COPY (SELECT id, state, \"releaseId\", \"releaseURL\" FROM \"Post\" WHERE state IN ('PUBLISHED','ERROR')) TO STDOUT" \
-    > "backups/postiz-results-$STAMP.tsv"
-  chmod 600 "backups/postiz-results-$STAMP.tsv"
-  {
-    echo 'BEGIN;'
-    echo 'CREATE TEMP TABLE results (id text PRIMARY KEY, state "State", "releaseId" text, "releaseURL" text);'
-    echo 'COPY results FROM STDIN;'
-    cat "backups/postiz-results-$STAMP.tsv"
-    echo '\.'
-    echo 'UPDATE "Post" p SET state = r.state, "releaseId" = r."releaseId", "releaseURL" = r."releaseURL" FROM results r WHERE p.id = r.id AND p.state <> r.state;'
-    # Lo que ya vencio y no consta como publicado pudo salir justo entonces: lo decide una persona
-    echo "UPDATE \"Post\" SET state = 'ERROR', error = 'Could not confirm the post status' WHERE state = 'QUEUE' AND \"publishDate\" <= now();"
-    echo 'COMMIT;'
-  } | docker exec -i "$DB" psql -U alchemyai -d postiz_restored -v ON_ERROR_STOP=1 -q
-
-  docker exec "$DB" psql -U alchemyai -d postgres -v ON_ERROR_STOP=1 -q \
-    -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'postiz'" > /dev/null
-  docker exec "$DB" psql -U alchemyai -d postgres -v ON_ERROR_STOP=1 -q \
-    -c "DROP DATABASE postiz" -c "ALTER DATABASE postiz_restored RENAME TO postiz"
-  log "base restaurada y conciliada con lo ya publicado. Por revisar a mano:"
-  psql_postiz "SELECT '  ' || id || '  ' || \"publishDate\" FROM \"Post\" WHERE error = 'Could not confirm the post status' AND state = 'ERROR' AND \"deletedAt\" IS NULL ORDER BY \"publishDate\" DESC LIMIT 50;"
-  log "Postiz quedo apagado. Revisa la lista y levantalo con ./deploy.sh <imagen>."
-  exit 0
-fi
+nothing_pending
 
 # 1. Respaldo de la base
 mkdir -p backups
@@ -105,12 +89,8 @@ if [ -n "$current" ]; then
   log "rollback disponible: ./deploy.sh rollback-$STAMP"
 fi
 
-# 3. Posts vencidos en cola: al arrancar el worker saldrian todos de golpe
-overdue=$(psql_postiz "SELECT count(*) FROM \"Post\" WHERE \"deletedAt\" IS NULL AND state='QUEUE' AND \"publishDate\" < now() - interval '5 minutes';")
-if [ "$overdue" != "0" ] && [ "${FORCE:-0}" != "1" ]; then
-  log "ALTO: $overdue posts vencidos en cola. Reprogramalos o cancelalos (ver incident_postiz_temporal_worker_race) o corre con FORCE=1."
-  exit 1
-fi
+# 3. Las redes que hoy tienen quien publique: la imagen nueva tiene que atender las mismas
+QUEUES="main $(if [ -n "$current" ]; then queues_of "$(docker exec postiz-app hostname 2>/dev/null || echo ninguno)"; fi | tr '\n' ' ')"
 
 # 4. Imagen nueva (compose usa :latest)
 # (comandos sueltos: dentro de una cadena && un fallo no detiene set -e)
@@ -146,6 +126,7 @@ for i in $(seq 1 36); do
 done
 
 # 6. App (comprueba que el contenedor corre la imagen pedida, no la anterior)
+nothing_pending || { log "no se cambio nada, pero :latest ya es la imagen nueva en este equipo"; exit 1; }
 docker compose up -d postiz
 running=$(docker inspect postiz-app -f '{{.Image}}')
 if [ "$running" != "$want" ]; then
@@ -155,8 +136,8 @@ fi
 for i in $(seq 1 60); do
   code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:4007/api/auth/can-register || true)
   if [ "$code" = "200" ]; then
-    log "API 200. Desplegado."
-    exit 0
+    log "API 200. Falta que los workers atiendan sus colas: $QUEUES"
+    break
   fi
   if docker logs --since "$((i * 5 + 30))s" postiz-app 2>&1 | grep -q 'accept-data-loss'; then
     log "prisma db push se detuvo por una advertencia de perdida de datos:"
@@ -166,5 +147,15 @@ for i in $(seq 1 60); do
   fi
   sleep 5
 done
-log "la API no respondio en 300 s; revisa: docker logs postiz-app"
+[ "$code" = "200" ] || { log "la API no respondio en 300 s; revisa: docker logs postiz-app"; exit 1; }
+
+# 7. Sin workers la API contesta y no se publica nada
+host=$(docker exec postiz-app hostname)
+for i in $(seq 1 60); do
+  missing=
+  for queue in $QUEUES; do polled_by "$queue" "$host" || missing="$missing $queue"; done
+  [ -n "$missing" ] || { log "Desplegado."; exit 0; }
+  sleep 5
+done
+log "NO esta desplegado: nadie atiende$missing tras 300 s; lo de esas colas no sale. Revisa: docker exec postiz-app pm2 logs orchestrator"
 exit 1
