@@ -233,22 +233,9 @@ export class PlatformConnectionsService {
       );
     }
 
+    const page = option.page ?? option.id;
     await this._channels.onPlatform(() =>
-      this._integrationService
-        .saveProviderPage(org.id, id, {
-          ...option,
-          page: option.page ?? option.id,
-        })
-        .catch((err) => {
-          // the unique id of the account in the organization
-          throw err?.code === 'P2002'
-            ? platformError(
-                409,
-                'This account is already connected as another channel',
-                'already_connected'
-              )
-            : err;
-        })
+      this._integrationService.saveProviderPage(org.id, id, { ...option, page })
     );
 
     // A page that already was a channel keeps that channel, with its posts,

@@ -188,13 +188,22 @@ export class PlatformChannelsService {
     try {
       return await call();
     } catch (err: any) {
-      throw err instanceof HttpException
-        ? err
-        : platformError(
-            400,
-            redactForClient(err?.message || 'The network refused the request'),
-            'network_error'
-          );
+      if (err instanceof HttpException) {
+        throw err;
+      }
+      // the account is unique in the organization
+      if (err?.code === 'P2002') {
+        throw platformError(
+          409,
+          'This account is already connected as another channel',
+          'already_connected'
+        );
+      }
+      throw platformError(
+        400,
+        redactForClient(err?.message || 'The network refused the request'),
+        'network_error'
+      );
     }
   }
 }
