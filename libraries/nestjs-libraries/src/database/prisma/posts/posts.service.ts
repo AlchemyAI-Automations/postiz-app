@@ -40,6 +40,7 @@ import { resolve, sep } from 'path';
 import { OpenaiService } from '@gitroom/nestjs-libraries/openai/openai.service';
 dayjs.extend(utc);
 import * as Sentry from '@sentry/nestjs';
+import { PENDING } from '@gitroom/nestjs-libraries/platform/platform.connecting';
 import { TemporalService } from 'nestjs-temporal-core';
 import { TypedSearchAttributes } from '@temporalio/common';
 import {
@@ -448,6 +449,12 @@ export class PostsService {
           if (!integration || integration.deletedAt) {
             throw new BadRequestException(
               `Integration with id ${post.integration.id} not found`
+            );
+          }
+          // AlchemyAI
+          if (integration.internalId.startsWith(PENDING)) {
+            throw new BadRequestException(
+              'Choose the page or account of this channel before posting to it'
             );
           }
 

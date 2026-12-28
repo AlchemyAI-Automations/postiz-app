@@ -40,6 +40,7 @@ import {
   PlatformConnecting,
   platformConnection,
 } from '@gitroom/nestjs-libraries/platform/platform.connecting';
+import { platformError } from '@gitroom/nestjs-libraries/platform/platform.error';
 
 dayjs.extend(utc);
 
@@ -184,8 +185,8 @@ export class IntegrationService {
     return this._integrationRepository.updateOnCustomerName(org, id, name);
   }
 
-  getIntegrationsList(org: string) {
-    return this._integrationRepository.getIntegrationsList(org);
+  getIntegrationsList(org: string, withUnconfirmed = false) {
+    return this._integrationRepository.getIntegrationsList(org, withUnconfirmed);
   }
 
   getChannelHealth(org: string, includeDeleted = false) {
@@ -514,6 +515,15 @@ export class IntegrationService {
       getIntegration.token,
       data
     );
+
+    // AlchemyAI: an error of the network can come as a profile without an id
+    if (data.id && String(getIntegrationInformation.id) !== String(data.id)) {
+      throw platformError(
+        400,
+        'The network did not give the chosen account, try again',
+        'network_error'
+      );
+    }
 
     await this.checkForDeletedOnceAndUpdate(
       org,

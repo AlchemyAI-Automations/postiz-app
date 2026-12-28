@@ -254,12 +254,13 @@ export class IntegrationRepository {
         return null;
       }
 
+      // AlchemyAI: they go with the page, upstream deletes them
       await this._posts.model.post.updateMany({
         where: {
           integrationId: id,
         },
         data: {
-          deletedAt: new Date(),
+          integrationId: existing.id,
         },
       });
     }
@@ -284,8 +285,7 @@ export class IntegrationRepository {
         ...(fresh?.tokenExpiration
           ? { tokenExpiration: fresh.tokenExpiration }
           : {}),
-        // AlchemyAI: a channel that was turned off stays off, with its posts
-        disabled: !!existing?.disabled,
+        // AlchemyAI: not `disabled`, a channel that was turned off stays off
         deletedAt: null,
         refreshNeeded: false,
       },
@@ -582,6 +582,7 @@ export class IntegrationRepository {
         inBetweenSteps: false,
         deletedAt: null,
         refreshNeeded: false,
+        platformUnconfirmed: null, // AlchemyAI
       },
     });
 
@@ -778,11 +779,13 @@ export class IntegrationRepository {
   // Without the tokens: nothing that lists the channels uses them, and a list
   // that never decrypts can never fail on a token (it is also read while a
   // payment webhook changes a subscription)
-  getIntegrationsList(org: string) {
+  // AlchemyAI: nor the ones that nobody confirmed, unless it is to show them
+  getIntegrationsList(org: string, withUnconfirmed = false) {
     return this._integration.model.integration.findMany({
       where: {
         organizationId: org,
         deletedAt: null,
+        ...(withUnconfirmed ? {} : { platformUnconfirmed: null }),
       },
       omit: {
         token: true,

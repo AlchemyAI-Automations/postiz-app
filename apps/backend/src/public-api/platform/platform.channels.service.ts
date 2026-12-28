@@ -34,7 +34,7 @@ export class PlatformChannelsService {
   // Without the tokens. A deleted channel is not found
   async load(orgId: string, id: string) {
     const channel = (
-      await this._integrationService.getIntegrationsList(orgId)
+      await this._integrationService.getIntegrationsList(orgId, true)
     ).find((integration) => integration.id === id);
     if (!channel) {
       throw platformError(404, 'Integration not found');
