@@ -5,7 +5,10 @@ import {
   Inject,
   Injectable,
 } from '@nestjs/common';
-import { IntegrationRepository } from '@gitroom/nestjs-libraries/database/prisma/integrations/integration.repository';
+import {
+  IntegrationRepository,
+  PENDING,
+} from '@gitroom/nestjs-libraries/database/prisma/integrations/integration.repository';
 import { IntegrationManager } from '@gitroom/nestjs-libraries/integrations/integration.manager';
 import {
   AnalyticsData,
@@ -34,6 +37,12 @@ import {
   EncryptionService,
   integrationEncryptedFields,
 } from '@gitroom/nestjs-libraries/services/encryption.service';
+import {
+  markWrongAccount,
+  PlatformConnecting,
+  platformConnection,
+} from '@gitroom/nestjs-libraries/platform/platform.connecting';
+import { platformError } from '@gitroom/nestjs-libraries/platform/platform.error';
 
 dayjs.extend(utc);
 
@@ -48,7 +57,8 @@ export class IntegrationService {
     @Inject(forwardRef(() => RefreshIntegrationService))
     private _refreshIntegrationService: RefreshIntegrationService,
     private _temporalService: TemporalService,
-    private _encryptionService: EncryptionService
+    private _encryptionService: EncryptionService,
+    private _platformConnecting: PlatformConnecting
   ) {}
 
   async changeActiveCron(orgId: string) {
@@ -131,7 +141,12 @@ export class IntegrationService {
           })
       : undefined;
 
-    return this._integrationRepository.createOrUpdateIntegration(
+    const save = (
+      repository: IntegrationRepository,
+      internalId: string,
+      rootInternalId?: string
+    ) =>
+      repository.createOrUpdateIntegration(
       additionalSettings,
       oneTimeToken,
       org,
@@ -151,6 +166,17 @@ export class IntegrationService {
       rootInternalId,
       expectedRootInternalId
     );
+
+    // AlchemyAI: a connection that Creatia started has its own rules
+    return platformConnection()
+      ? this._platformConnecting.save(
+          org,
+          provider,
+          { internalId, rootInternalId },
+          isBetweenSteps,
+          save
+        )
+      : save(this._integrationRepository, internalId, rootInternalId);
   }
 
   updateIntegrationGroup(org: string, id: string, group: string) {
@@ -161,8 +187,8 @@ export class IntegrationService {
     return this._integrationRepository.updateOnCustomerName(org, id, name);
   }
 
-  getIntegrationsList(org: string) {
-    return this._integrationRepository.getIntegrationsList(org);
+  getIntegrationsList(org: string, withUnfinished = false) {
+    return this._integrationRepository.getIntegrationsList(org, withUnfinished);
   }
 
   getChannelHealth(org: string, includeDeleted = false) {
@@ -179,6 +205,10 @@ export class IntegrationService {
     >,
     provider: SocialProvider
   ) {
+    // AlchemyAI: also when a renewed token took the mark away
+    if (integration.internalId.startsWith(PENDING)) {
+      return true;
+    }
     return (
       !!provider?.pageRequiredToPost &&
       (integration.inBetweenSteps ||
@@ -247,6 +277,7 @@ export class IntegrationService {
     newProvider: string,
     auth: { id: string; username: string }
   ) {
+    markWrongAccount(); // AlchemyAI: what every error below means
     const existing = await this._integrationRepository.getIntegrationByInternalId(
       org,
       oldInternalId
@@ -486,6 +517,34 @@ export class IntegrationService {
       getIntegration.token,
       data
     );
+
+    // AlchemyAI: an error of the network can come as a profile without an id
+    const pageId = getIntegrationInformation?.id;
+    if (!pageId || (data.id && String(pageId) !== String(data.id))) {
+      throw platformError(
+        400,
+        'The network did not give the chosen account, try again',
+        'network_error'
+      );
+    }
+    // AlchemyAI: they were written for this channel, nobody asked to publish
+    // them on the other one
+    const existing =
+      await this._integrationRepository.getIntegrationByInternalId(
+        org,
+        String(pageId)
+      );
+    if (
+      existing &&
+      existing.id !== id &&
+      (await this._integrationRepository.getPostsForChannel(org, id)).length
+    ) {
+      throw platformError(
+        409,
+        'This page is already another channel, and this one has posts: delete them first',
+        'channel_has_posts'
+      );
+    }
 
     await this.checkForDeletedOnceAndUpdate(
       org,

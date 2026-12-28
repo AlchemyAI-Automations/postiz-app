@@ -45,11 +45,30 @@ model Organization {
   webhooks            Webhooks[]
   oauthApp            OAuthApp[]
   oauthAuthorizations OAuthAuthorization[]
+  platform            PlatformOrganization?
 
   @@index([apiKey])
   @@index([streakSince])
   @@index([paymentId])
   @@index([deletedAt])
+}
+
+// AlchemyAI: the organizations that Creatia made through the platform API
+// (alchemyai/PLATFORM_API.md), the only ones that it administers
+model PlatformOrganization {
+  organizationId String       @id
+  externalId     String       @unique
+  createdAt      DateTime     @default(now())
+  organization   Organization @relation(fields: [organizationId], references: [id])
+}
+
+// AlchemyAI: a channel that somebody connected in a browser, until Creatia says
+// that it was the person of its session. It is disabled meanwhile.
+model PlatformUnconfirmedChannel {
+  integrationId String      @id
+  state         String
+  createdAt     DateTime    @default(now())
+  integration   Integration @relation(fields: [integrationId], references: [id], onDelete: Cascade)
 }
 
 model Tags {
@@ -402,6 +421,7 @@ model Integration {
   orderItems            OrderItems[]
   plugs                 Plugs[]
   posts                 Post[]
+  platformUnconfirmed   PlatformUnconfirmedChannel?
 
   @@unique([organizationId, internalId])
   @@index([rootInternalId])
@@ -517,6 +537,7 @@ model Post {
   @@index([intervalInDays])
   @@index([lastMessageId])
   @@index([createdAt])
+  @@index([updatedAt]) // AlchemyAI: GET /platform/posts/changes, every minute
   @@index([integrationId])
 }
 

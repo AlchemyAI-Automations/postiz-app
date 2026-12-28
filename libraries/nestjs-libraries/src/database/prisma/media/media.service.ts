@@ -111,8 +111,13 @@ export class MediaService {
     return this._mediaRepository.deleteMedia(org, id);
   }
 
-  getMediaById(id: string) {
-    return this._mediaRepository.getMediaById(id);
+  getMediaById(id: string, org?: string) {
+    return this._mediaRepository.getMediaById(id, org);
+  }
+
+  // AlchemyAI
+  countMediaOfOtherOrganizations(org: string, ids: string[]) {
+    return this._mediaRepository.countMediaOfOtherOrganizations(org, ids);
   }
 
   async generateImage(

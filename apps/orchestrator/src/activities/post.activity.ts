@@ -256,7 +256,8 @@ export class PostActivity {
               media: await this._postService.updateMedia(
                 p.id,
                 JSON.parse(p.image || '[]'),
-                getIntegration?.convertToJPEG || false
+                getIntegration?.convertToJPEG || false,
+                integration.organizationId // AlchemyAI
               ),
             }))
           ),
@@ -467,7 +468,8 @@ export class PostActivity {
         media: await this._postService.updateMedia(
           p.id,
           JSON.parse(p.image || '[]'),
-          getIntegration?.convertToJPEG || false
+          getIntegration?.convertToJPEG || false,
+          integration.organizationId // AlchemyAI
         ),
       }))
     );
@@ -605,7 +607,8 @@ export class PostActivity {
 
       const post = await this._postService.getPostByForWebhookId(
         postId,
-        integrationId
+        integrationId,
+        orgId // AlchemyAI
       );
       await Promise.all(
         webhooks.map(async (webhook) => {

@@ -7,6 +7,7 @@ import {
   Post,
   UseFilters,
   UseGuards,
+  UseInterceptors,
 } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
 import { ioRedis } from '@gitroom/nestjs-libraries/redis/redis.service';
@@ -28,6 +29,9 @@ import { OrganizationService } from '@gitroom/nestjs-libraries/database/prisma/o
 import { getSsrfSafeDispatcher } from '@gitroom/nestjs-libraries/dtos/webhooks/ssrf.safe.dispatcher';
 import { ThrottlerRealIpGuard } from '@gitroom/nestjs-libraries/throttler/throttler.provider';
 import { PermissionsService } from '@gitroom/backend/services/auth/permissions/permissions.service';
+import { redactForClient } from '@gitroom/nestjs-libraries/platform/platform.post.error';
+import { markWrongAccount } from '@gitroom/nestjs-libraries/platform/platform.connecting';
+import { PlatformConnectInterceptor } from '@gitroom/backend/public-api/platform/platform.connect.interceptor';
 
 @ApiTags('Integrations')
 @Controller('/integrations')
@@ -48,6 +52,7 @@ export class NoAuthIntegrationsController {
   @Post('/social-connect/:integration')
   @CheckPolicies([AuthorizationActions.Create, Sections.CHANNEL])
   @UseFilters(new NotEnoughScopesFilter())
+  @UseInterceptors(PlatformConnectInterceptor) // AlchemyAI: back to Creatia
   async connectSocialMedia(
     @Param('integration') integration: string,
     @Body() body: ConnectIntegrationDto
@@ -158,6 +163,7 @@ export class NoAuthIntegrationsController {
               expiresIn: auth.expiresIn,
             });
           } catch (err: any) {
+            markWrongAccount(); // AlchemyAI
             return res({
               error: err.message,
               accessToken: '',
@@ -184,7 +190,11 @@ export class NoAuthIntegrationsController {
           });
         }
 
-        console.log(`Authentication failed for ${integration}:`, err);
+        // AlchemyAI: never the whole error, it carries the request
+        console.log(
+          `Authentication failed for ${integration}:`,
+          redactForClient(String((err as Error)?.message || err))
+        );
         return res({
           error: 'Authentication failed',
           accessToken: '',
@@ -243,7 +253,10 @@ export class NoAuthIntegrationsController {
           pages = await integrationProvider[fetchMethod](accessToken);
         }
       } catch (err) {
-        console.log('Failed to fetch pages:', err);
+        console.log(
+          'Failed to fetch pages:',
+          redactForClient(String((err as Error)?.message || err)) // AlchemyAI
+        );
         throw new NotEnoughScopes(
           err instanceof NotEnoughScopes
             ? err.message

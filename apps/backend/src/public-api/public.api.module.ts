@@ -12,10 +12,24 @@ import { PublicIntegrationsController } from '@gitroom/backend/public-api/routes
 import { PublicAuthMiddleware } from '@gitroom/backend/services/auth/public.auth.middleware';
 import { SuperAdminGuard } from '@gitroom/backend/services/auth/super.admin.guard';
 import { PublicMediaReferenceController } from '@gitroom/backend/public-api/routes/v1/public.media.reference.controller';
+import { PlatformOrganizationsController } from '@gitroom/backend/public-api/routes/v1/platform.organizations.controller';
+import { PlatformChannelsController } from '@gitroom/backend/public-api/routes/v1/platform.channels.controller';
+import { PlatformPostsController } from '@gitroom/backend/public-api/routes/v1/platform.posts.controller';
+import { PlatformContentController } from '@gitroom/backend/public-api/routes/v1/platform.content.controller';
+import { PlatformChannelsService } from '@gitroom/backend/public-api/platform/platform.channels.service';
+import { PlatformConnectionsService } from '@gitroom/backend/public-api/platform/platform.connections.service';
+import { PlatformContentService } from '@gitroom/backend/public-api/platform/platform.content.service';
+import { IntegrationsController } from '@gitroom/backend/api/routes/integrations.controller';
+import { NoAuthIntegrationsController } from '@gitroom/backend/api/routes/no.auth.integrations.controller';
 
 const authenticatedController = [
   PublicIntegrationsController,
   PublicMediaReferenceController,
+  // AlchemyAI: the platform API, see alchemyai/PLATFORM_API.md
+  PlatformOrganizationsController,
+  PlatformChannelsController,
+  PlatformPostsController,
+  PlatformContentController,
 ];
 @Module({
   imports: [UploadModule],
@@ -30,6 +44,13 @@ const authenticatedController = [
     CodesService,
     IntegrationManager,
     SuperAdminGuard,
+    // AlchemyAI: the two controllers are here as providers, the platform API
+    // runs the logic that upstream keeps in them
+    IntegrationsController,
+    NoAuthIntegrationsController,
+    PlatformChannelsService,
+    PlatformConnectionsService,
+    PlatformContentService,
   ],
   get exports() {
     return [...this.imports, ...this.providers];

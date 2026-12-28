@@ -10,11 +10,11 @@ import {
   Put,
   Query,
   UploadedFile,
+  UseFilters,
   UseGuards,
   UseInterceptors,
 } from '@nestjs/common';
 import { streamUploadOptions } from '@gitroom/nestjs-libraries/upload/multer.stream.engine';
-import { omit } from 'lodash';
 import { ApiTags } from '@nestjs/swagger';
 import { GetOrgFromRequest } from '@gitroom/nestjs-libraries/user/org.from.request';
 import { GetIncludeDeletedFromRequest } from '@gitroom/nestjs-libraries/user/include.deleted.from.request';
@@ -61,10 +61,12 @@ import { GetOrgActivityDto } from '@gitroom/nestjs-libraries/dtos/analytics/get.
 import { ResetCreditsDto } from '@gitroom/nestjs-libraries/dtos/billing/reset.credits.dto';
 import { SubscriptionService } from '@gitroom/nestjs-libraries/database/prisma/subscriptions/subscription.service';
 import dayjs from 'dayjs';
-import { isAllowedUploadPath } from '@gitroom/helpers/utils/valid.url.path';
+import { PlatformNotFoundFilter } from '@gitroom/backend/public-api/platform/platform.controller';
+import { preparePublicPost } from '@gitroom/backend/public-api/platform/platform.prepare.post';
 
 @ApiTags('Public API')
 @Controller('/public/v1')
+@UseFilters(PlatformNotFoundFilter) // AlchemyAI: 404 for an id of another organization
 export class PublicIntegrationsController {
   constructor(
     private _integrationService: IntegrationService,
@@ -153,39 +155,11 @@ export class PublicIntegrationsController {
     @Body() rawBody: any
   ) {
     Sentry.metrics.count('public_api-request', 1);
-    const body = await this._postsService.mapTypeToPost(
-      {
-        ...rawBody,
-        // a date per channel is a dashboard feature, the public API keeps one
-        // date for the whole request
-        posts: Array.isArray(rawBody?.posts)
-          ? rawBody.posts.map((post: any) => omit(post, 'date'))
-          : rawBody?.posts,
-      },
+    // AlchemyAI: shared with POST /posts/validate
+    const { body, validation } = await preparePublicPost(
+      this._postsService,
       org.id,
-      rawBody?.type === 'draft' || true
-    );
-    body.type = rawBody.type;
-
-    if (
-      process.env.RESTRICT_UPLOAD_DOMAINS &&
-      body.posts.some((p) =>
-        p.value.some((a) => a.image.some((i) => !isAllowedUploadPath(i.path)))
-      )
-    ) {
-      throw new HttpException(
-        {
-          msg: `All media must be uploaded through our upload API route and contain the domain: ${process.env.RESTRICT_UPLOAD_DOMAINS}`,
-        },
-        400
-      );
-    }
-
-    // Server-side validation — same rules as the dashboard, surfaced as a
-    // readable 400 (see PostValidationExceptionFilter).
-    const validation = await this._postsService.validatePosts(
-      org.id,
-      body.posts
+      rawBody
     );
 
     const fail = (item: (typeof validation)[number], error: string) => {
@@ -322,7 +296,7 @@ export class PublicIntegrationsController {
     @Query('group') group?: string
   ) {
     Sentry.metrics.count('public_api-request', 1);
-    return (await this._integrationService.getIntegrationsList(org.id))
+    return (await this._integrationService.getIntegrationsList(org.id, true))
       .filter((integration) => !group || integration.customer?.id === group)
       .map((integration) => ({
         id: integration.id,
@@ -330,6 +304,17 @@ export class PublicIntegrationsController {
         identifier: integration.providerIdentifier,
         picture: integration.picture,
         disabled: integration.disabled,
+        // AlchemyAI: whether it can publish
+        refreshNeeded: integration.refreshNeeded,
+        inBetweenSteps:
+          integration.inBetweenSteps ||
+          this._integrationService.needsPageSelection(
+            integration,
+            this._integrationManager.getSocialIntegration(
+              integration.providerIdentifier
+            )
+          ),
+        tokenExpiration: integration.tokenExpiration,
         profile: integration.profile,
         customer: integration.customer
           ? {

@@ -19,7 +19,7 @@ import {
 } from '@prisma/client';
 import { GetPostsDto } from '@gitroom/nestjs-libraries/dtos/posts/get.posts.dto';
 import { GetPostsListDto } from '@gitroom/nestjs-libraries/dtos/posts/get.posts.list.dto';
-import { groupBy, shuffle, uniqBy } from 'lodash';
+import { groupBy, shuffle, uniq, uniqBy } from 'lodash';
 import { v4 as uuidv4 } from 'uuid';
 import { CreateGeneratedPostsDto } from '@gitroom/nestjs-libraries/dtos/generator/create.generated.posts.dto';
 import { IntegrationService } from '@gitroom/nestjs-libraries/database/prisma/integrations/integration.service';
@@ -40,6 +40,7 @@ import { resolve, sep } from 'path';
 import { OpenaiService } from '@gitroom/nestjs-libraries/openai/openai.service';
 dayjs.extend(utc);
 import * as Sentry from '@sentry/nestjs';
+import { PENDING } from '@gitroom/nestjs-libraries/database/prisma/integrations/integration.repository';
 import { TemporalService } from 'nestjs-temporal-core';
 import { TypedSearchAttributes } from '@temporalio/common';
 import {
@@ -411,11 +412,13 @@ export class PostsService {
     return [];
   }
 
-  async getStatistics(orgId: string, id: string) {
+  // AlchemyAI: `onlyOwn` leaves out the short links of other organizations
+  async getStatistics(orgId: string, id: string, onlyOwn = false) {
     const getPost = await this.getPostsRecursively(id, true, orgId, true);
     const content = getPost.map((p) => p.content);
     const shortLinksTracking = await this._shortLinkService.getStatistics(
-      content
+      content,
+      onlyOwn ? orgId : undefined
     );
 
     return {
@@ -442,7 +445,8 @@ export class PostsService {
             post.integration.id
           );
 
-          if (!integration) {
+          // AlchemyAI: nor a deleted one
+          if (!integration || integration.deletedAt) {
             throw new BadRequestException(
               `Integration with id ${post.integration.id} not found`
             );
@@ -520,7 +524,13 @@ export class PostsService {
     );
   }
 
-  async updateMedia(id: string, imagesList: any[], convertToJPEG = false) {
+  // AlchemyAI: only the media of the organization of the post
+  async updateMedia(
+    id: string,
+    imagesList: any[],
+    convertToJPEG: boolean,
+    orgId: string
+  ) {
     try {
       let imageUpdateNeeded = false;
       const getImageList = await Promise.all(
@@ -533,12 +543,12 @@ export class PostsService {
 
               if (!p.path) {
                 imageUpdateNeeded = true;
-                return this._mediaService.getMediaById(p.id);
+                return this._mediaService.getMediaById(p.id, orgId);
               }
 
               // the normalizer may have replaced the file after the post was
               // composed; a record still processing publishes the original
-              const fresh = await this._mediaService.getMediaById(p.id);
+              const fresh = await this._mediaService.getMediaById(p.id, orgId);
               if (fresh?.status === 'ready' && fresh.path !== p.path) {
                 imageUpdateNeeded = true;
                 return { ...p, name: fresh.name, path: fresh.path };
@@ -762,7 +772,8 @@ export class PostsService {
           image: await this.updateMedia(
             post.id,
             JSON.parse(post.image || '[]'),
-            convertToJPEG
+            convertToJPEG,
+            post.organizationId
           ),
         }))
       ),
@@ -947,8 +958,8 @@ export class PostsService {
     return this._postRepository.countPostsFromDay(orgId, date);
   }
 
-  getPostByForWebhookId(id: string, integrationId: string) {
-    return this._postRepository.getPostByForWebhookId(id, integrationId);
+  getPostByForWebhookId(id: string, integrationId: string, orgId: string) {
+    return this._postRepository.getPostByForWebhookId(id, integrationId, orgId);
   }
 
   async startWorkflow(
@@ -1133,6 +1144,51 @@ export class PostsService {
     return '';
   }
 
+  // AlchemyAI: a channel of Creatia has no account until its page is chosen
+  private assertHasPage(integration?: { internalId: string } | null) {
+    if (integration?.internalId.startsWith(PENDING)) {
+      throw new BadRequestException(
+        'Choose the page or account of this channel before posting to it'
+      );
+    }
+  }
+
+  // AlchemyAI: the posts to update, the files and the covers of the settings
+  // can't belong to another organization, an id that doesn't exist yet is a new
+  // post (the editor makes one for every post)
+  async assertOwnReferences(orgId: string, posts: CreatePostDto['posts']) {
+    const idsOf = (list: any[]) => uniq(list.map((p) => p?.id).filter(Boolean));
+    const values = posts.flatMap((post) => post.value || []);
+    const postIds = idsOf(values);
+    const mediaIds = idsOf([
+      ...values.flatMap((value) => value.image || []),
+      ...posts.flatMap((post) =>
+        Object.values(post.settings || {}).filter((value: any) => value?.path)
+      ),
+    ]);
+
+    if (
+      postIds.length &&
+      (await this._postRepository.countPostsOfOtherOrganizations(
+        orgId,
+        postIds
+      ))
+    ) {
+      throw new NotFoundException('Post not found');
+    }
+    if (
+      mediaIds.length &&
+      (await this._mediaService.countMediaOfOtherOrganizations(orgId, mediaIds))
+    ) {
+      throw new NotFoundException('Media not found');
+    }
+    for (const id of idsOf(posts.map((post) => post.integration))) {
+      this.assertHasPage(
+        await this._integrationService.getIntegrationById(orgId, id)
+      );
+    }
+  }
+
   async createPost(
     orgId: string,
     body: CreatePostDto,
@@ -1141,21 +1197,9 @@ export class PostsService {
   ): Promise<any[]> {
     const postList = [];
     const batchId = uuidv4();
+    // AlchemyAI: of the whole request, before writing the first channel
+    await this.assertOwnReferences(orgId, body.posts);
     for (const post of body.posts) {
-      // the posts to update can't belong to another organization, an id that
-      // doesn't exist yet is a new post (the editor makes one for every post)
-      const postIds = [
-        ...new Set((post.value || []).map((p) => p.id).filter(Boolean)),
-      ];
-      if (
-        postIds.length &&
-        (await this._postRepository.countPostsOfOtherOrganizations(
-          orgId,
-          postIds
-        ))
-      ) {
-        throw new NotFoundException('Post not found');
-      }
       const provider = this._integrationManager.getSocialIntegration(
         (post.settings as any)?.__type
       );
@@ -1365,6 +1409,7 @@ export class PostsService {
         // In-place update: keep the current state and leave the running
         // publish workflow alone.
         type: 'update',
+        inter: root.intervalInDays, // AlchemyAI: or it stops repeating
         shortLink: false,
         tags: ((root as any).tags || []).map((t: any) => ({
           value: t.tag.name,
@@ -1414,6 +1459,9 @@ export class PostsService {
     }
 
     const state: State = status === 'draft' ? 'DRAFT' : 'QUEUE';
+    if (state === 'QUEUE') {
+      this.assertHasPage(getPostById.integration); // AlchemyAI
+    }
     await this._postRepository.changeState(id, state);
 
     try {
@@ -1649,7 +1697,8 @@ export class PostsService {
     previewId: string,
     body: CreatePublicCommentDto,
     userId: string | null,
-    ip: string
+    ip: string,
+    skipCaptcha = false // AlchemyAI: the platform API knows who is calling
   ) {
     const posts = await this.getPostsRecursively(previewId, false);
     if (!posts.length) {
@@ -1665,7 +1714,9 @@ export class PostsService {
       if (!body.displayName?.trim()) {
         throw new BadRequestException('Name is required');
       }
-      await this.verifyRecaptcha(body.recaptchaToken, ip);
+      if (!skipCaptcha) {
+        await this.verifyRecaptcha(body.recaptchaToken, ip);
+      }
     }
 
     const hasStart = typeof body.anchorStart === 'number';

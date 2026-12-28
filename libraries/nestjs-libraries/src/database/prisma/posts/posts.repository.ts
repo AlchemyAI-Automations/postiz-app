@@ -16,7 +16,7 @@ import weekOfYear from 'dayjs/plugin/weekOfYear';
 import isSameOrAfter from 'dayjs/plugin/isSameOrAfter';
 import utc from 'dayjs/plugin/utc';
 import { v4 as uuidv4 } from 'uuid';
-import { capitalize } from 'lodash';
+import { capitalize, pick } from 'lodash';
 import { CreateTagDto } from '@gitroom/nestjs-libraries/dtos/posts/create.tag.dto';
 import {
   EncryptionService,
@@ -27,6 +27,22 @@ dayjs.extend(isoWeek);
 dayjs.extend(weekOfYear);
 dayjs.extend(isSameOrAfter);
 dayjs.extend(utc);
+
+// AlchemyAI: what is kept of a post that failed
+const errorBodyFields = [
+  'id',
+  'group',
+  'state',
+  'publishDate',
+  'intervalInDays',
+  'integrationId',
+  'content',
+  'image',
+  'settings',
+  'delay',
+  'releaseId',
+  'releaseURL',
+];
 
 @Injectable()
 export class PostsRepository {
@@ -169,7 +185,8 @@ export class PostsRepository {
   // the 'Unknown Error' placeholder instead). Internal debug strings (e.g.
   // 'Refresh channel needed') and unmapped failures come out as null, except
   // the two unconfirmed-post strings, which get the notification's text.
-  private curatedError(
+  // AlchemyAI: not private, the platform API shows the same text
+  curatedError(
     error?: string | null,
     integration?: { providerIdentifier: string; name: string }
   ): string | null {
@@ -623,7 +640,13 @@ export class PostsRepository {
             organizationId: update.organizationId,
             platform: update.integration.providerIdentifier,
             postId: update.id,
-            body: typeof body === 'string' ? body : JSON.stringify(body),
+            body:
+              typeof body === 'string'
+                ? body
+                : JSON.stringify(
+                    // AlchemyAI: without the channel, that carries its tokens
+                    [body].flat().map((post) => pick(post, errorBodyFields))
+                  ),
           },
         });
       } catch (err) {}
@@ -1200,6 +1223,7 @@ export class PostsRepository {
     return this._tags.model.tags.update({
       where: {
         id,
+        orgId, // AlchemyAI
       },
       data: {
         name: body.name,
@@ -1256,7 +1280,20 @@ export class PostsRepository {
     });
   }
 
-  async getPostByForWebhookId(postId: string, integrationId: string) {
+  // AlchemyAI: `own`. The id is the one that the network gave, and a site of a
+  // client can answer with the id of the draft of somebody else. A post that
+  // went out is in ERROR while one of its comments fails
+  async getPostByForWebhookId(
+    postId: string,
+    integrationId: string,
+    organizationId: string
+  ) {
+    const own = {
+      organizationId,
+      integrationId,
+      state: { in: [State.PUBLISHED, State.ERROR] },
+      releaseId: { not: null as string | null },
+    };
     const select = {
       id: true,
       content: true,
@@ -1276,6 +1313,7 @@ export class PostsRepository {
 
     const posts = await this._post.model.post.findMany({
       where: {
+        ...own,
         id: postId,
         deletedAt: null,
         parentPostId: null,
@@ -1291,8 +1329,8 @@ export class PostsRepository {
     // already stored on the row as releaseId before the webhook is sent.
     return this._post.model.post.findMany({
       where: {
+        ...own,
         releaseId: postId,
-        integrationId,
         deletedAt: null,
         parentPostId: null,
       },

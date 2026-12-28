@@ -66,6 +66,11 @@ export const ContinueIntegration: FC<{
         refresh: searchParams.refresh || '',
       };
     }
+    // AlchemyAI: X says it like this when the person cancels. Without a code it
+    // is an error, as in the other networks
+    if (provider === 'x' && searchParams.denied) {
+      return { state: searchParams.denied, error: 'access_denied' };
+    }
     if (provider === 'x') {
       return {
         state: searchParams.oauth_token || '',
@@ -165,7 +170,16 @@ export const ContinueIntegration: FC<{
         pages,
         returnURL,
         extensionToken,
+        platformRedirect,
       } = await data.json();
+
+      // AlchemyAI: a connection started by Creatia goes back to it, with the
+      // result (or the error) already in the address
+      if (platformRedirect) {
+        window.location.replace(platformRedirect);
+        return;
+      }
+
       const onboarding = resOnboarding || searchParams.onboarding === 'true';
 
       // Store refresh token in extension for background cookie refresh

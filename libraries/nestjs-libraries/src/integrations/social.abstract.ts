@@ -56,11 +56,12 @@ export function truncateForTemporal(value: any, max: number): string {
   }
 
   const str = typeof value === 'string' ? value : safeStringify(value);
+  // AlchemyAI: a network can repeat the token of the channel in its answer
   if (str.length <= max) {
-    return str;
+    return redactSecrets(str);
   }
 
-  return `${str.slice(0, max)}… [truncated ${str.length - max} chars]`;
+  return `${redactSecrets(str.slice(0, max))}… [truncated ${str.length - max} chars]`;
 }
 
 export class RefreshToken extends ApplicationFailure {
@@ -170,17 +171,19 @@ function safeStringify(obj: any) {
 // AlchemyAI: the diagnostic logs below must never write credentials to the
 // container logs (Meta providers send access_token in the query string, and
 // provider errors can carry Authorization headers).
-const redactSecrets = (text: string) =>
+export const redactSecrets = (text: string) =>
   String(text)
     .replace(
-      /((?:access_token|refresh_token|client_secret|token|key|secret)=)[^&\s"']+/gi,
+      /((?:access_token|refresh_token|client_secret|token|key|secret|signature)=["']?)[^&\s"',]+/gi,
       '$1[redacted]'
     )
     .replace(
       /("(?:authorization|access_token|refresh_token|accessToken|refreshToken|client_secret)"\s*:\s*")[^"]*/gi,
       '$1[redacted]'
     )
-    .replace(/(Bearer|OAuth)\s+[^\s"',]+/gi, '$1 [redacted]');
+    .replace(/(Bearer)\s+[^\s"',]+/gi, '$1 [redacted]')
+    // without a name, as Meta does: "Malformed access token EAAB..."
+    .replace(/((?:token|oauth)[^a-z0-9]+)[a-z0-9_|.:-]{20,}/gi, '$1[redacted]');
 
 export abstract class SocialAbstract {
   abstract identifier: string;
