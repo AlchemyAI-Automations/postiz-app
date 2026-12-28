@@ -61,9 +61,39 @@ model PlatformOrganization {
   organizationId String       @id
   externalId     String       @unique
   pausedAt       DateTime?
+  // the last pause that ended: what expired inside of it never goes out
+  lastPausedAt   DateTime?
+  resumedAt      DateTime?
   createdAt      DateTime     @default(now())
   updatedAt      DateTime     @updatedAt
   organization   Organization @relation(fields: [organizationId], references: [id])
+}
+
+// AlchemyAI: the events for Creatia, written in the same transaction as the
+// change they tell about and sent by PlatformEventsService until answered.
+// `sequence` only grows: it is the version of the post or channel.
+model PlatformEvent {
+  id            String       @id @default(uuid())
+  sequence      Int          @unique @default(autoincrement())
+  // the same transition written twice (an activity that is repeated) is one
+  dedupeKey     String       @unique
+  type          String
+  postId        String?
+  integrationId String?
+  payload       String?
+  attempts      Int          @default(0)
+  lastError     String?
+  createdAt     DateTime     @default(now())
+  nextAttemptAt DateTime     @default(now())
+  deliveredAt   DateTime?
+  supersededAt  DateTime?
+  expiredAt     DateTime?
+  post          Post?        @relation(fields: [postId], references: [id])
+  integration   Integration? @relation(fields: [integrationId], references: [id])
+
+  @@index([postId, sequence])
+  @@index([integrationId, sequence])
+  @@index([deliveredAt, supersededAt, expiredAt, nextAttemptAt])
 }
 
 model Tags {
@@ -416,6 +446,7 @@ model Integration {
   orderItems            OrderItems[]
   plugs                 Plugs[]
   posts                 Post[]
+  platformEvents        PlatformEvent[]
 
   @@unique([organizationId, internalId])
   @@index([rootInternalId])
@@ -502,6 +533,13 @@ model Post {
   createdAt                  DateTime                  @default(now())
   updatedAt                  DateTime                  @updatedAt
   deletedAt                  DateTime?
+  // AlchemyAI: which run of the workflow is publishing it, since when, and for
+  // which schedule. One run claims a post before sending it, and a post that is
+  // being sent cannot be scheduled again (platform.publishing.service.ts)
+  publishRunId               String?
+  publishClaimedAt           DateTime?
+  scheduleVersion            Int                       @default(0)
+  platformEvents             PlatformEvent[]
   comments                   Comments[]
   errors                     Errors[]
   payoutProblems             PayoutProblems[]
@@ -525,6 +563,8 @@ model Post {
   // pages PostgreSQL has marked all-visible; on a table that changes as much
   // as this one, that is only part of them.
   @@index([organizationId, publishDate, state, deletedAt])
+  // AlchemyAI: GET /public/v1/posts/changes
+  @@index([organizationId, updatedAt, id])
   @@index([organizationId, intervalInDays])
   @@index([parentPostId])
   @@index([submittedForOrderId])
