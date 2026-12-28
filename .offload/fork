@@ -1,12 +1,13 @@
 # Everything a change of this fork has to pass, on the shared Linux box (`offload fork`): types and builds of the
-# backend and the orchestrator, types of the frontend, an additive schema, the fork tests, and the platform API
-# end to end: real backend, orchestrator, Postgres, Redis and Temporal, with fake networks inside the container.
+# backend and the orchestrator, types of the frontend, the schema over the one of origin/main with data, the fork
+# tests, the deploy script, and end to end against real servers: an instance like the live one, with none of the new
+# variables and next to one of origin/main, and the platform API of Creatia. The networks are fake.
 # It never talks to our services: every address and key below is fake, and the run has no network.
 # on: linux
 # image: node:22-bookworm
-# memory: 16g
-# cpus: 10
-# minutes: 45
+# memory: 20g
+# cpus: 12
+# minutes: 60
 (apt-get update && apt-get install -y --no-install-recommends postgresql redis-server openssl) > /tmp/apt.log 2>&1 || { tail -20 /tmp/apt.log; exit 1; }
 case $(uname -m) in
   aarch64|arm64) arch=arm64 sum=5d95ec183531597b140f330c6b0ad8be711936fec8e83cc0b4334f4a454f7bd3 ;;
@@ -17,16 +18,32 @@ echo "$sum  /tmp/temporal.tgz" | sha256sum -c - > /dev/null || { echo 'the Tempo
 tar xz -C /usr/local/bin -f /tmp/temporal.tgz temporal
 npm install --global --no-fund --no-update-notifier pnpm@10.6.1 > /tmp/pnpm.log 2>&1 || { tail -20 /tmp/pnpm.log; exit 1; }
 pnpm install --frozen-lockfile > /tmp/install.log 2>&1 || { tail -40 /tmp/install.log; exit 1; }
+SCHEMA=libraries/nestjs-libraries/src/database/prisma/schema.prisma
 # Prisma downloads its schema engine the first time, and the run has no network.
-pnpm exec prisma migrate diff --from-empty --to-schema-datamodel libraries/nestjs-libraries/src/database/prisma/schema.prisma --script > /tmp/engine.log 2>&1 || { tail -20 /tmp/engine.log; exit 1; }
+pnpm exec prisma migrate diff --from-empty --to-schema-datamodel $SCHEMA --script > /tmp/engine.log 2>&1 || { tail -20 /tmp/engine.log; exit 1; }
+# origin/main as it is published, to compare with. The repository is public. The dependencies are the ones already
+# installed, as hard links, except for the client that Prisma generates from its schema.
+git clone --quiet --depth 1 --branch main https://github.com/AlchemyAI-Automations/postiz-app /base || exit 1
+if cmp -s pnpm-lock.yaml /base/pnpm-lock.yaml; then
+  cp -al node_modules /base/node_modules && rm -rf /base/node_modules/.prisma /base/node_modules/@prisma/client &&
+  cp -a node_modules/.prisma /base/node_modules/.prisma && cp -a node_modules/@prisma/client /base/node_modules/@prisma/client &&
+  (cd /base && pnpm exec prisma generate --schema $SCHEMA) > /tmp/base.log 2>&1 || { tail -20 /tmp/base.log; exit 1; }
+else
+  (cd /base && pnpm install --frozen-lockfile) > /tmp/base.log 2>&1 || { tail -20 /tmp/base.log; exit 1; }
+fi
 # --- run
 . alchemyai/verify/env.sh
-step schema additive_schema
+step schema upgrade_schema
 step build-backend pnpm run build:backend &
 step build-orchestrator pnpm run build:orchestrator &
+step build-base build_base &
 step types-frontend frontend_types &
 wait
 step fork-tests pnpm exec jest -c alchemyai/jest.config.js --ci
-step serve serve
-step platform-api pnpm exec jest -c alchemyai/jest.e2e.config.js --ci --runInBand --forceExit
+step deploy-script bash alchemyai/verify/deploy.test.sh
+step serve serve_all
+step live-instance pnpm exec jest -c alchemyai/jest.e2e.config.js --ci --runInBand --forceExit live-instance
+step platform-api pnpm exec jest -c alchemyai/jest.e2e.config.js --ci --runInBand --forceExit platform-api
+step isolation pnpm exec jest -c alchemyai/jest.e2e.config.js --ci --runInBand --forceExit isolation
+step publishing pnpm exec jest -c alchemyai/jest.e2e.config.js --ci --runInBand --forceExit publishing
 finish

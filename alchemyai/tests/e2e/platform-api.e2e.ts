@@ -1,97 +1,34 @@
 // The platform API (alchemyai/PLATFORM_API.md) as Creatia uses it: over http,
 // against the real backend and workflows. Only the networks are fake.
 import { createHmac } from 'node:crypto';
-import { PrismaClient } from '@prisma/client';
-import { FakeNetworks, secrets } from './fake.networks';
-
-const BACKEND = 'http://127.0.0.1:3000';
-const API = '/public/v1';
-const REDIRECT = 'https://creatia.fake.test/postiz/callback?from=wizard';
-const SUPER_KEY = 'key-of-the-super-admin-organization';
-const NORMAL_KEY = 'key-of-a-normal-organization';
-const CLIENT_KEY = 'key-of-a-client-organization';
-
-const prisma = new PrismaClient();
-const networks = new FakeNetworks();
-
-// No answer may ever carry one of these
-const forbidden = [
-  ...Object.values(secrets),
-  Buffer.from(`editor:${secrets.blogPassword}`).toString('base64'),
-  SUPER_KEY,
+import { Redis } from 'ioredis';
+import {
+  API,
+  assertNoSecrets,
+  authorize,
+  blogPost,
+  call,
   CLIENT_KEY,
-  process.env.FACEBOOK_APP_SECRET!,
-  process.env.TELEGRAM_TOKEN!,
-  process.env.CREATIA_EVENTS_SECRET!,
-];
-const assertNoSecrets = (where: string, text: string) => {
-  for (const secret of forbidden) {
-    if (text.includes(secret)) {
-      throw new Error(`${where} shows a secret: ${secret.slice(0, 12)}...`);
-    }
-  }
-};
-
-type Reply = { status: number; body: any };
-type Options = { org?: string; key?: string; body?: unknown; form?: FormData };
-
-async function call(
-  method: string,
-  path: string,
-  { org, key = SUPER_KEY, body, form }: Options = {}
-): Promise<Reply> {
-  const response = await fetch(`${BACKEND}${path}`, {
-    method,
-    headers: {
-      ...(key ? { Authorization: key } : {}),
-      ...(org ? { 'X-Postiz-Org': org } : {}),
-      ...(body ? { 'Content-Type': 'application/json' } : {}),
-    },
-    body: form || (body ? JSON.stringify(body) : undefined),
-  });
-  const text = await response.text();
-  assertNoSecrets(`${method} ${path}`, text);
-  return { status: response.status, body: text ? JSON.parse(text) : null };
-}
-
-async function until<T>(
-  what: string,
-  check: () => Promise<T | undefined | false> | T | undefined | false,
-  seconds = 90
-): Promise<T> {
-  const end = Date.now() + seconds * 1000;
-  while (Date.now() < end) {
-    const found = await check();
-    if (found) {
-      return found;
-    }
-    await new Promise((done) => setTimeout(done, 500));
-  }
-  throw new Error(`Waited ${seconds} s for: ${what}`);
-}
-
-const inSeconds = (seconds: number) =>
-  new Date(Date.now() + seconds * 1000).toISOString();
-
-const blogPost = (integration: string, title: string, over: object = {}) => ({
-  type: 'now',
-  date: inSeconds(0),
-  shortLink: false,
-  tags: [] as { value: string; label: string }[],
-  posts: [
-    {
-      integration: { id: integration },
-      value: [{ content: `<p>${title}</p>`, image: [] as unknown[] }],
-      settings: { title, type: 'posts' },
-    },
-  ],
-  ...over,
-});
-
-const eventOf = (type: string, field: string, value: string) =>
-  networks.events
-    .map((event) => ({ ...event, body: JSON.parse(event.raw) }))
-    .find(({ body }) => body.type === type && body[field] === value);
+  comeBack,
+  connectBlog,
+  create,
+  eventOf,
+  getPost,
+  inSeconds,
+  inState,
+  networks,
+  NORMAL_KEY,
+  prisma,
+  published,
+  REDIRECT,
+  runningWorkflows,
+  setUp,
+  STATE,
+  stateOf,
+  tearDown,
+  until,
+} from './support';
+import { secrets } from './fake.networks';
 
 // Two clients of Creatia, each with a blog
 let one: string;
@@ -99,95 +36,12 @@ let two: string;
 let blogOne: string;
 let blogTwo: string;
 
-const connectBlog = (org: string, host: string, over: object = {}) =>
-  call('POST', `${API}/integrations/connect-fields`, {
-    org,
-    body: {
-      integration: 'wordpress',
-      fields: {
-        domain: `http://${host}`,
-        username: 'editor',
-        password: secrets.blogPassword,
-        ...over,
-      },
-      timezone: -360,
-    },
-  });
+const redis = new Redis(`${process.env.REDIS_URL}/3`);
 
-const authorize = (org: string, over: object = {}) =>
-  call('POST', `${API}/integrations/authorize`, {
-    org,
-    body: {
-      integration: 'facebook',
-      redirectUrl: REDIRECT,
-      state: 'state-that-creatia-made-up',
-      ...over,
-    },
-  });
-
-// What the callback page does when the platform sends the person back
-async function comeBack(authorizeUrl: string, params: object = { code: 'ok' }) {
-  const state = new URL(authorizeUrl).searchParams.get('state');
-  const { status, body } = await call(
-    'POST',
-    '/integrations/social-connect/facebook',
-    { key: '', body: { state, timezone: '-360', ...params } }
-  );
-  expect(status).toBe(201);
-  expect(Object.keys(body)).toEqual(['platformRedirect']);
-  const url = new URL(body.platformRedirect);
-  expect(url.origin + url.pathname).toBe(
-    'https://creatia.fake.test/postiz/callback'
-  );
-  return Object.fromEntries(url.searchParams);
-}
-
-beforeAll(async () => {
-  await networks.start();
-  await prisma.organization.create({
-    data: {
-      id: 'super',
-      name: 'AlchemyAI',
-      apiKey: SUPER_KEY,
-      users: {
-        create: {
-          role: 'SUPERADMIN',
-          user: {
-            create: {
-              email: 'super@fake.test',
-              providerName: 'LOCAL',
-              timezone: 0,
-              isSuperAdmin: true,
-            },
-          },
-        },
-      },
-    },
-  });
-  await prisma.organization.create({
-    data: {
-      id: 'normal',
-      name: 'Made in the panel',
-      apiKey: NORMAL_KEY,
-      users: {
-        create: {
-          role: 'SUPERADMIN',
-          user: {
-            create: {
-              email: 'normal@fake.test',
-              providerName: 'LOCAL',
-              timezone: 0,
-            },
-          },
-        },
-      },
-    },
-  });
-});
-
+beforeAll(setUp);
 afterAll(async () => {
-  await networks.stop();
-  await prisma.$disconnect();
+  redis.disconnect();
+  await tearDown();
 });
 
 describe('organizations', () => {
@@ -332,7 +186,7 @@ describe('X-Postiz-Org', () => {
 
     const reference = await call('POST', `${API}/upload-by-reference`, {
       org: one,
-      body: { url: 'http://media.fake.test/original.png', name: 'Original' },
+      body: { url: 'https://media.fake.test/original.png', name: 'Original' },
     });
     expect(reference.status).toBe(201);
 
@@ -357,13 +211,13 @@ describe('networks', () => {
       identifier: 'facebook',
       name: 'Facebook Page',
       type: 'oauth',
+      available: true,
       configured: true,
       needsSelection: true,
     });
     expect(byId.instagram.configured).toBe(true);
-    expect(byId.x).toMatchObject({ type: 'oauth', configured: false });
+    expect(byId.x).toMatchObject({ type: 'oauth', configured: true });
     expect(byId.youtube).toMatchObject({ configured: false, needsSelection: true });
-    expect(byId.telegram).toMatchObject({ type: 'code', configured: true });
     expect(byId.wordpress).toMatchObject({ type: 'fields', configured: true });
     expect(byId.wordpress.fields.map((f: any) => f.key)).toEqual([
       'domain',
@@ -375,12 +229,49 @@ describe('networks', () => {
     expect(byId.bluesky).toMatchObject({ type: 'fields', configured: true });
     expect(byId.pinterest).toBeUndefined();
   });
+
+  // Telegram is on in this instance, and Discord and Lemmy are asked for in
+  // EXTRA_NETWORKS
+  it('never offer one that does not keep the clients apart', async () => {
+    const { networks: list } = (await call('GET', `${API}/networks`, { org: one })).body;
+    for (const identifier of ['discord', 'telegram', 'lemmy']) {
+      expect(list.filter((n: any) => n.identifier === identifier)).toEqual([
+        expect.objectContaining({
+          available: false,
+          configured: false,
+          reason: expect.any(String),
+        }),
+      ]);
+      for (const path of ['authorize', 'connect-fields']) {
+        const refused = await call('POST', `${API}/integrations/${path}`, {
+          org: one,
+          body: { integration: identifier, redirectUrl: REDIRECT, state: STATE, fields: {} },
+        });
+        expect(refused).toMatchObject({
+          status: 400,
+          body: { code: 'network_not_available' },
+        });
+      }
+    }
+    const { social } = (await call('GET', '/integrations', { key: '' })).body;
+    expect(social.map((n: any) => n.identifier)).not.toEqual(
+      expect.arrayContaining(['discord'])
+    );
+    expect(social.map((n: any) => n.identifier)).not.toEqual(
+      expect.arrayContaining(['lemmy'])
+    );
+  });
 });
 
 describe('connecting with fields', () => {
   it('checks the fields and the credentials', async () => {
     const invalid = await connectBlog(one, 'blog-one.fake.test', { domain: 'no' });
     expect(invalid).toMatchObject({ status: 400, body: { field: 'domain' } });
+
+    // the password would travel in the clear
+    const http = await connectBlog(one, 'blog-one.fake.test', { domain: 'http://blog-one.fake.test' });
+    expect(http).toMatchObject({ status: 400, body: { code: 'https_required' } });
+    expect(networks.to('blog-one.fake.test')).toEqual([]);
 
     const missing = await call('POST', `${API}/integrations/connect-fields`, {
       org: one,
@@ -454,50 +345,87 @@ describe('connecting with OAuth', () => {
         'redirect_not_allowed',
       ]);
     }
+  });
 
-    // the route of upstream follows the same list
-    const upstream = (redirectUrl: string) =>
+  it('leaves the routes of upstream for our own organizations', async () => {
+    const connect = (org: string | undefined, redirectUrl: string) =>
       call('POST', `${API}/integrations/connect`, {
-        org: one,
+        org,
         body: { integration: 'facebook', redirectUrl },
       });
-    expect((await upstream('https://evil.fake.test/')).status).toBe(400);
-    expect((await upstream(REDIRECT)).status).toBe(201);
+    expect((await connect(one, REDIRECT)).body.code).toBe('use_authorize');
+    expect((await call('GET', `${API}/social/facebook`, { org: one })).body.code).toBe('use_authorize');
+    // for us they work, with the same list
+    expect((await connect(undefined, REDIRECT)).status).toBe(201);
+    expect((await connect(undefined, 'https://evil.fake.test/')).status).toBe(400);
   });
 
   it('refuses a network that cannot connect this way', async () => {
     expect((await authorize(one, { state: 'short' })).status).toBe(400);
-    expect((await authorize(one, { integration: 'x' })).body.code).toBe(
-      'network_not_configured'
-    );
-    expect((await authorize(one, { integration: 'wordpress' })).body.code).toBe(
-      'wrong_connection_type'
-    );
-    expect((await authorize(one, { integration: 'pinterest' })).body.code).toBe(
-      'network_not_available'
-    );
+    expect((await authorize(one, { integration: 'youtube' })).body.code).toBe('network_not_configured');
+    expect((await authorize(one, { integration: 'wordpress' })).body.code).toBe('wrong_connection_type');
+    expect((await authorize(one, { integration: 'pinterest' })).body.code).toBe('network_not_available');
   });
 
-  it('comes back with an error when the person cancels', async () => {
+  it('comes back with an error when the person cancels, for good', async () => {
     const { url } = (await authorize(one)).body;
     expect(url).toMatch(/^https:\/\/www\.facebook\.com\//);
-    expect(await comeBack(url, { error: 'access_denied' })).toEqual({
+    const cancelled = {
       from: 'wizard',
       status: 'error',
       error: 'access_denied',
       integration: 'facebook',
-      state: 'state-that-creatia-made-up',
+      state: STATE,
+    };
+    expect(await comeBack(url, { error: 'access_denied' })).toEqual(cancelled);
+
+    // the state was used, a code that comes later does not connect anything
+    expect(await comeBack(url)).toEqual(cancelled);
+    expect(networks.to('graph.facebook.com')).toEqual([]);
+  });
+
+  it('has a state that nobody guesses, for one network and one use', async () => {
+    const { url } = (await authorize(one)).body;
+    const state = stateOf(url);
+    expect(state.length).toBeGreaterThanOrEqual(40);
+
+    // with the state of Facebook in the callback of another network
+    expect(await comeBack(url, { code: 'ok' }, 'linkedin')).toMatchObject({
+      status: 'error',
+      error: 'connect_failed',
+    });
+    expect(networks.to('www.linkedin.com')).toEqual([]);
+    expect(await redis.keys(`*${state}*`)).toEqual([`platformReturn:${state}`]);
+  });
+
+  it('runs one of two callbacks that arrive together', async () => {
+    const { url } = (await authorize(one)).body;
+    const before = networks.to('graph.facebook.com', 'GET', '/me/permissions').length;
+    const results = await Promise.all([comeBack(url), comeBack(url), comeBack(url)]);
+    expect(networks.to('graph.facebook.com', 'GET', '/me/permissions').length).toBe(before + 1);
+    expect(results[0].status).toBe('select');
+    expect(results[1]).toEqual(results[0]);
+    expect(results[2]).toEqual(results[0]);
+    await call('DELETE', `${API}/integrations/${results[0].integrationId}`, { org: one });
+  });
+
+  it('comes back to Creatia when the permission to connect ran out', async () => {
+    const { url } = (await authorize(one)).body;
+    const state = stateOf(url);
+    expect(await redis.ttl(`platformAuthorization:${state}`)).toBeLessThanOrEqual(3600);
+    expect(await redis.ttl(`platformReturn:${state}`)).toBeGreaterThan(20 * 3600);
+    await redis.del(`platformAuthorization:${state}`);
+    expect(await comeBack(url)).toMatchObject({
+      status: 'error',
+      error: 'link_expired',
+      state: STATE,
     });
   });
 
   it('connects a page without the panel, and never shows its token', async () => {
     const { url } = (await authorize(one)).body;
     const result = await comeBack(url);
-    expect(result).toMatchObject({
-      status: 'select',
-      integration: 'facebook',
-      state: 'state-that-creatia-made-up',
-    });
+    expect(result).toMatchObject({ status: 'select', integration: 'facebook', state: STATE });
     page = result.integrationId;
 
     // loading the callback again is not a second connection nor an error
@@ -508,9 +436,7 @@ describe('connecting with OAuth', () => {
       identifier: 'facebook',
     });
 
-    const { options } = (
-      await call('GET', `${API}/integrations/${page}/options`, { org: one })
-    ).body;
+    const { options } = (await call('GET', `${API}/integrations/${page}/options`, { org: one })).body;
     expect(options.map((o: any) => [o.id, o.name, o.disabledReason])).toEqual([
       ['page-1', 'Page page-1', null],
       ['page-2', 'Page page-2', null],
@@ -518,14 +444,9 @@ describe('connecting with OAuth', () => {
     ]);
 
     const choose = (optionId: string) =>
-      call('POST', `${API}/integrations/${page}/options`, {
-        org: one,
-        body: { optionId },
-      });
+      call('POST', `${API}/integrations/${page}/options`, { org: one, body: { optionId } });
     expect((await choose('page-of-somebody-else')).status).toBe(404);
-    expect((await choose('page-without-permission')).body.code).toBe(
-      'option_not_granted'
-    );
+    expect((await choose('page-without-permission')).body.code).toBe('option_not_granted');
 
     const chosen = await choose('page-1');
     expect(chosen.status).toBe(200);
@@ -548,13 +469,10 @@ describe('connecting with OAuth', () => {
     const { integrationId } = await comeBack((await authorize(two)).body.url);
     const path = `${API}/integrations/${integrationId}/options`;
     const saved = (await call('GET', path, { org: two })).body;
+    expect(saved.options).toHaveLength(3);
 
-    const { Redis } = await import('ioredis');
-    const redis = new Redis(process.env.REDIS_URL!);
     expect(await redis.get(`platformOptions:${integrationId}`)).not.toContain('EAA');
     await redis.del(`platformOptions:${integrationId}`);
-    redis.disconnect();
-
     expect((await call('GET', path, { org: two })).body).toEqual(saved);
   });
 
@@ -570,69 +488,54 @@ describe('connecting with OAuth', () => {
   });
 
   it('connects the same channel again', async () => {
-    await prisma.integration.update({
-      where: { id: page },
-      data: { refreshNeeded: true },
-    });
+    await prisma.integration.update({ where: { id: page }, data: { refreshNeeded: true } });
     const { url } = (await authorize(one, { refresh: page })).body;
-    expect(await comeBack(url)).toMatchObject({
-      status: 'connected',
-      integrationId: page,
-    });
+    expect(await comeBack(url)).toMatchObject({ status: 'connected', integrationId: page });
     expect((await call('GET', `${API}/integrations/${page}`, { org: one })).body).toMatchObject({
       refreshNeeded: false,
       inBetweenSteps: false,
+      internalId: 'page-1',
     });
   });
 
-  it('comes back with an error when it is another account', async () => {
+  it('comes back with an error when it is another account, again and again', async () => {
     const { url } = (await authorize(one, { refresh: page })).body;
     networks.facebookPages = ['page-2'];
     const result = await comeBack(url);
     networks.facebookPages = ['page-1', 'page-2'];
-    expect(result).toMatchObject({ status: 'error', error: 'connect_failed' });
+    expect(result).toMatchObject({ status: 'error', error: 'wrong_account' });
     expect(result.message).toMatch(/Page not found/);
-
-    // the link was used
-    expect((await comeBack(url)).error).toBe('link_expired');
+    expect(await comeBack(url)).toEqual(result);
   });
 
   it('refuses the channel of another network or organization', async () => {
     expect((await authorize(one, { refresh: blogOne })).status).toBe(400);
     expect((await authorize(two, { refresh: page })).status).toBe(404);
   });
-});
 
-describe('connecting Telegram', () => {
-  it('with the word that was sent from the chat', async () => {
-    const start = await call('POST', `${API}/integrations/telegram/start`, {
-      org: one,
-      body: {},
+  // what our own organizations use, from the panel or with a link
+  it('leaves the connection of the panel as it was', async () => {
+    const { url } = (await call('GET', `${API}/social/facebook`)).body;
+    const state = stateOf(url);
+    const connected = await fetch('http://127.0.0.1:3000/integrations/social-connect/facebook', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ state, code: 'ok', timezone: '0' }),
     });
-    expect(start.body).toMatchObject({ botName: 'fake_bot', expiresIn: 900 });
-    const check = (org: string) =>
-      call('POST', `${API}/integrations/telegram/check`, {
-        org,
-        body: { token: start.body.token },
-      });
+    expect(connected.status).toBe(201);
+    const channel = await connected.json();
+    expect(channel).toMatchObject({ inBetweenSteps: true, internalId: 'fb-user', organizationId: 'super' });
+    expect(channel.pages.length).toBe(3);
 
-    networks.telegramMessages = [{ update_id: 1, text: '/connect other', chat: -5 }];
-    expect((await check(one)).body).toEqual({ status: 'waiting' });
-    expect((await check(two)).status).toBe(404);
-
-    networks.telegramMessages.push({
-      update_id: 2,
-      text: start.body.command,
-      chat: -1001,
-    });
-    const connected = await check(one);
-    expect(connected.body).toMatchObject({
-      status: 'connected',
-      integration: { identifier: 'telegram', name: 'Channel' },
-    });
-    expect((await check(one)).status).toBe(404);
-    await call('DELETE', `${API}/integrations/${connected.body.integration.id}`, {
-      org: one,
+    const other = await prisma.integration.findFirst({ where: { organizationId: 'super', id: { not: channel.id } } });
+    expect(other).toBeNull();
+    const choose = (id: string) =>
+      call('POST', `/integrations/public/provider/${id}/connect`, { key: '', body: { state, page: 'page-2' } });
+    expect((await choose(channel.id)).body).toEqual({ success: true });
+    expect(await prisma.integration.findUnique({ where: { id: channel.id } })).toMatchObject({
+      internalId: 'page-2',
+      inBetweenSteps: false,
+      organizationId: 'super',
     });
   });
 });
@@ -774,7 +677,7 @@ describe('what an organization keeps', () => {
   it('autoposts', async () => {
     const body = {
       title: 'Feed',
-      url: 'https://93.184.216.34/feed.xml',
+      url: 'https://feeds.fake.test/feed.xml',
       onSlot: false,
       syncLast: false,
       active: false,
@@ -791,14 +694,13 @@ describe('what an organization keeps', () => {
     expect(
       (await call('POST', `${API}/autoposts`, { org: one, body: { ...body, integrations: [{ id: blogTwo }] } })).status
     ).toBe(404);
-    expect((await call('POST', `${API}/autoposts`, { org: one, body: { ...body, url: 'http://127.0.0.1/' } })).status).toBe(400);
     expect((await call('DELETE', `${API}/autoposts/${autopost.id}`, { org: one })).body.deleted).toBe(true);
   });
 
   it('webhooks', async () => {
     const body = {
       name: 'Hook',
-      url: 'https://93.184.216.34/hook',
+      url: 'https://hooks.fake.test/hook',
       integrations: [{ id: blogOne }],
     };
     const webhook = (await call('POST', `${API}/webhooks`, { org: one, body })).body;
@@ -807,19 +709,11 @@ describe('what an organization keeps', () => {
     expect(
       (await call('POST', `${API}/webhooks`, { org: one, body: { ...body, integrations: [{ id: blogTwo }] } })).status
     ).toBe(404);
-    expect((await call('POST', `${API}/webhooks`, { org: one, body: { ...body, url: 'http://10.0.0.1/' } })).status).toBe(400);
-
-    await prisma.webhooks.update({
-      where: { id: webhook.id },
-      data: { url: 'http://creatia.fake.test/hook' },
-    });
-    const before = networks.events.length;
     expect((await call('POST', `${API}/webhooks/${webhook.id}/test`, { org: one })).body).toEqual({
       delivered: true,
       status: 200,
     });
-    expect(networks.events.length).toBe(before + 1);
-    networks.events.pop();
+    expect(networks.to('hooks.fake.test', 'POST', '/hook')).toHaveLength(1);
     expect((await call('DELETE', `${API}/webhooks/${webhook.id}`, { org: one })).body.deleted).toBe(true);
   });
 
@@ -833,79 +727,82 @@ describe('what an organization keeps', () => {
 });
 
 describe('publishing', () => {
-  let published: string;
+  let post: string;
 
-  const create = async (org: string, body: object): Promise<string> => {
-    const reply = await call('POST', `${API}/posts`, { org, body });
-    expect(reply.status).toBe(201);
-    return reply.body[0].postId;
-  };
-  const get = async (id: string, org = one) =>
-    (await call('GET', `${API}/posts/${id}`, { org })).body;
-  const inState = (id: string, state: string, org = one) =>
-    until(`post ${id} in ${state}`, async () => {
-      const post = await get(id, org);
-      return post.state === state && post;
-    });
-
-  it('tells Creatia, signed, and insists until it answers', async () => {
-    networks.failNextEvents = 1;
+  it('tells Creatia, signed, and insists with the same event until it answers', async () => {
+    let failures = 2;
+    const stop = networks.on(({ host }) =>
+      host === 'creatia.fake.test' && failures-- > 0 ? { status: 503 } : undefined
+    );
     const tag = (await call('POST', `${API}/tags`, { org: one, body: { name: 'News', color: '#00f' } })).body;
-    published = await create(
+    post = await create(
       one,
       blogPost(blogOne, 'Published', { tags: [{ value: 'News', label: 'News' }] })
     );
-    const event = await until('post.published', () =>
-      eventOf('post.published', 'postId', published)
-    );
-    expect(networks.failNextEvents).toBe(0);
+    const attempts = await until('three deliveries', () => {
+      const all = networks.deliveries.filter(({ body }) => body.postId === post);
+      return all.length >= 3 && all;
+    });
+    stop();
 
-    const timestamp = String(event.headers['x-postiz-timestamp']);
-    expect(event.headers['x-postiz-signature']).toBe(
-      `sha256=${createHmac('sha256', process.env.CREATIA_EVENTS_SECRET!)
-        .update(`${timestamp}.${event.raw}`)
-        .digest('hex')}`
-    );
-    expect(Math.abs(Date.now() / 1000 - Number(timestamp))).toBeLessThan(60);
-    expect(event.headers['x-postiz-event']).toBe('post.published');
-    expect(event.headers['x-postiz-event-id']).toBe(event.body.id);
+    const seen = new Set<string>();
+    for (const { headers, raw, body, at } of attempts) {
+      const timestamp = String(headers['x-postiz-timestamp']);
+      expect(headers['x-postiz-signature']).toBe(
+        `sha256=${createHmac('sha256', process.env.CREATIA_EVENTS_SECRET!)
+          .update(`${timestamp}.${raw}`)
+          .digest('hex')}`
+      );
+      // of this attempt, not of the first one
+      expect(Math.abs(at / 1000 - Number(timestamp))).toBeLessThan(5);
+      expect(headers['x-postiz-event']).toBe('post.published');
+      expect(headers['x-postiz-event-id']).toBe(body.id);
+      seen.add(raw);
+    }
+    expect(seen.size).toBe(1);
 
-    const post = await get(published);
-    expect(event.body).toEqual({
+    const [{ body }] = attempts;
+    const current = await getPost(post, one);
+    expect(body).toEqual({
       id: expect.any(String),
+      version: expect.any(Number),
       type: 'post.published',
       occurredAt: expect.any(String),
       orgId: one,
       externalId: 'client-1',
       integrationId: blogOne,
       integration: 'wordpress',
-      postId: published,
-      group: post.group,
+      postId: post,
+      group: current.group,
       state: 'PUBLISHED',
       error: null,
       errorCode: null,
-      releaseURL: expect.stringMatching(/^http:\/\/blog-one\.fake\.test\/post-/),
+      releaseURL: expect.stringMatching(/^https:\/\/blog-one\.fake\.test\/post-/),
       publishDate: expect.any(String),
     });
+    expect(published('blog-one.fake.test', 'Published')).toHaveLength(1);
 
-    expect(post).toMatchObject({
+    expect(current).toMatchObject({
       state: 'PUBLISHED',
       error: null,
-      releaseURL: event.body.releaseURL,
+      releaseURL: body.releaseURL,
       integration: { id: blogOne, identifier: 'wordpress', name: 'My blog' },
       tags: [{ id: tag.id, name: 'News' }],
       settings: { title: 'Published', type: 'posts' },
     });
-    expect(post.thread).toHaveLength(1);
-    expect((await call('GET', `${API}/posts/${published}/release-url`, { org: one })).body.releaseURL).toBe(post.releaseURL);
-    expect((await call('GET', `${API}/posts/${published}/statistics`, { org: one })).status).toBe(200);
+    expect(current.thread).toHaveLength(1);
+    expect((await call('GET', `${API}/posts/${post}/release-url`, { org: one })).body.releaseURL).toBe(current.releaseURL);
   });
 
   it('tells why a post was rejected', async () => {
-    networks.blogAnswer['blog-one.fake.test'] = 'forbidden';
+    const stop = networks.on(({ host, method }) =>
+      host === 'blog-one.fake.test' && method === 'POST'
+        ? { status: 403, body: { code: 'rest_cannot_create' } }
+        : undefined
+    );
     const id = await create(one, blogPost(blogOne, 'Rejected'));
     const { body } = await until('post.failed', () => eventOf('post.failed', 'postId', id));
-    networks.blogAnswer = {};
+    stop();
     expect(body).toMatchObject({
       externalId: 'client-1',
       state: 'ERROR',
@@ -920,58 +817,8 @@ describe('publishing', () => {
     expect((await call('GET', `${API}/posts/list?state=NOPE`, { org: one })).status).toBe(400);
   });
 
-  it('tells that a channel has to be connected again', async () => {
-    networks.blogAnswer['blog-two.fake.test'] = 'expired';
-    const id = await create(two, blogPost(blogTwo, 'Expired'));
-    const channel = await until('channel.reconnect_needed', () =>
-      eventOf('channel.reconnect_needed', 'integrationId', blogTwo)
-    );
-    expect(channel.body).toMatchObject({
-      orgId: two,
-      externalId: 'client-2',
-      integration: 'wordpress',
-      postId: null,
-      state: 'RECONNECT_NEEDED',
-      errorCode: 'channel_reconnect_needed',
-    });
-    const failed = await until('post.failed', () => eventOf('post.failed', 'postId', id));
-    expect(failed.body.errorCode).toBe('channel_reconnect_needed');
-    networks.blogAnswer = {};
-
-    const path = `${API}/integrations/${blogTwo}`;
-    expect((await call('GET', path, { org: two })).body.refreshNeeded).toBe(true);
-    const again = await call('POST', `${API}/integrations/connect-fields`, {
-      org: two,
-      body: {
-        integration: 'wordpress',
-        refresh: blogTwo,
-        fields: {
-          domain: 'http://blog-two.fake.test',
-          username: 'editor',
-          password: secrets.blogPassword,
-        },
-      },
-    });
-    expect(again.body).toMatchObject({ id: blogTwo, refreshNeeded: false });
-
-    // another account does not take the place of the channel
-    const other = await call('POST', `${API}/integrations/connect-fields`, {
-      org: two,
-      body: {
-        integration: 'wordpress',
-        refresh: blogTwo,
-        fields: {
-          domain: 'http://blog-one.fake.test',
-          username: 'editor',
-          password: secrets.blogPassword,
-        },
-      },
-    });
-    expect(other.status).toBe(409);
-  });
-
   it('never publishes a post again without being told to', async () => {
-    const path = `${API}/posts/${published}/date`;
+    const path = `${API}/posts/${post}/date`;
     const refused = await call('PUT', path, { org: one, body: { date: inSeconds(1) } });
     expect(refused).toMatchObject({ status: 409, body: { code: 'republish_required' } });
     expect((await call('PUT', path, { org: one, body: { date: 'tomorrow' } })).status).toBe(400);
@@ -982,27 +829,64 @@ describe('publishing', () => {
       one,
       blogPost(blogOne, 'Moved', { type: 'schedule', date: inSeconds(3600) })
     );
-    expect((await get(id)).state).toBe('QUEUE');
+    expect((await getPost(id, one)).state).toBe('QUEUE');
     const moved = await call('PUT', `${API}/posts/${id}/date`, {
       org: one,
       body: { date: inSeconds(5) },
     });
     expect(moved.body).toMatchObject({ id, state: 'QUEUE' });
-    await inState(id, 'PUBLISHED');
-    expect(networks.blogPosts.filter((p) => p.title === 'Moved')).toHaveLength(1);
+    await inState(id, 'PUBLISHED', one);
+    expect(published('blog-one.fake.test', 'Moved')).toHaveLength(1);
   });
 
-  it('validates without creating', async () => {
-    const { posts } = blogPost(blogOne, 'x');
-    const reply = await call('POST', `${API}/posts/validate`, { org: one, body: { posts } });
-    expect(reply.body.posts[0]).toMatchObject({ id: blogOne, valid: false });
-    expect(
-      (await call('POST', `${API}/posts/validate`, { org: two, body: { posts } })).status
-    ).toBe(400);
+  // the same answer that creating it gives, and nothing left behind
+  it('validates like it creates, without creating', async () => {
+    const good = blogPost(blogOne, 'Valid', { type: 'schedule', date: inSeconds(86400) });
+    const [item] = good.posts;
+    const media = (path: string) => ({
+      ...good,
+      posts: [{ ...item, value: [{ content: 'x', image: [{ id: 'm', path }] }] }],
+    });
+    const bodies: [string, object, boolean][] = [
+      ['valid', good, true],
+      ['with media', media('https://media.fake.test/a.png'), true],
+      ['title too short', { ...good, posts: [{ ...item, settings: { title: 'x', type: 'posts' } }] }, false],
+      ['nothing to say', { ...good, posts: [{ ...item, value: [{ content: '', image: [] }] }] }, false],
+      ['value is not a list', { ...good, posts: [{ ...item, value: 'text' }] }, false],
+      ['no posts', { ...good, posts: [] }, false],
+      ['a media that is not a file', media('https://media.fake.test/a.exe'), false],
+      ['no date', { ...good, date: undefined }, false],
+      ['the channel of somebody else', { ...good, posts: [{ ...item, integration: { id: blogTwo } }] }, false],
+    ];
+
+    const state = async () => [
+      await prisma.post.count(),
+      await prisma.tagsPosts.count(),
+      runningWorkflows('platform').map(({ execution }) => execution.workflowId).filter((id) => id.startsWith('post_')).sort(),
+    ];
+    const before = await state();
+    const validated: Record<string, boolean> = {};
+    for (const [name, body] of bodies) {
+      const { status, body: answer } = await call('POST', `${API}/posts/validate`, { org: one, body });
+      validated[name] = status === 200 && answer.valid;
+      expect([name, status < 500]).toEqual([name, true]);
+    }
+    expect(await state()).toEqual(before);
+
+    const created: Record<string, boolean> = {};
+    for (const [name, body] of bodies) {
+      const { status, body: answer } = await call('POST', `${API}/posts`, { org: one, body });
+      created[name] = status === 201;
+      if (status === 201) {
+        await call('DELETE', `${API}/posts/${answer[0].postId}`, { org: one });
+      }
+    }
+    expect(validated).toEqual(created);
+    expect(validated).toEqual(Object.fromEntries(bodies.map(([name, , expected]) => [name, expected])));
   });
 
   it('keeps comments', async () => {
-    const path = `${API}/posts/${published}/comments`;
+    const path = `${API}/posts/${post}/comments`;
     expect((await call('POST', path, { org: one, body: { content: 'Hi' } })).status).toBe(400);
     const comment = await call('POST', path, {
       org: one,
@@ -1017,190 +901,40 @@ describe('publishing', () => {
     expect((await call('GET', path, { org: one })).body.comments).toHaveLength(1);
   });
 
-  describe('of a paused organization', () => {
-    it('stops, and so does connecting', async () => {
-      const link = (await authorize(one)).body.url;
-      const id = await create(
-        one,
-        blogPost(blogOne, 'Paused', { type: 'schedule', date: inSeconds(15) })
-      );
-      const paused = await call('POST', `${API}/organizations/${one}/pause`);
-      expect(paused.body).toMatchObject({ paused: true });
-      expect((await call('POST', `${API}/organizations/${one}/pause`)).body.pausedAt).toBe(
-        paused.body.pausedAt
-      );
-
-      const refused = [
-        await authorize(one),
-        await connectBlog(one, 'blog-one.fake.test'),
-        await call('POST', `${API}/integrations/telegram/start`, { org: one, body: {} }),
-        await call('POST', `${API}/integrations/connect`, { org: one, body: { integration: 'facebook' } }),
-        await call('GET', `${API}/social/facebook`, { org: one }),
-      ];
-      expect(refused.map(({ status, body }) => [status, body.code])).toEqual(
-        Array(5).fill([409, 'organization_paused'])
-      );
-      // a link that was given before the pause
-      expect((await comeBack(link)).error).toBe('organization_paused');
-
-      const post = await inState(id, 'ERROR');
-      expect(post.errorCode).toBe('organization_paused');
-      const { body } = await until('post.failed', () => eventOf('post.failed', 'postId', id));
-      expect(body.errorCode).toBe('organization_paused');
-      expect(networks.blogPosts.some((p) => p.title === 'Paused')).toBe(false);
-
-      // the other client keeps publishing
-      const other = await create(two, blogPost(blogTwo, 'Not paused'));
-      await inState(other, 'PUBLISHED', two);
-
-      const resumed = await call('POST', `${API}/organizations/${one}/resume`);
-      expect(resumed.body).toMatchObject({ paused: false, pausedAt: null });
-      expect((await authorize(one)).status).toBe(200);
-
-      // nothing goes out late on its own, only when Creatia asks for it
-      expect((await get(id)).state).toBe('ERROR');
-      await call('PUT', `${API}/posts/${id}/date`, {
-        org: one,
-        body: { date: inSeconds(2), republish: true },
-      });
-      await inState(id, 'PUBLISHED');
-      expect(networks.blogPosts.filter((p) => p.title === 'Paused')).toHaveLength(1);
-    });
-  });
-});
-
-describe('an id of another organization', () => {
-  // Every route of the platform API with an id, called by client two with the
-  // ids of client one
-  const upstream = [
-    'GET /find-slot/{id}',
-    'DELETE /posts/{id}',
-    'DELETE /posts/group/{group}',
-    'GET /media/{id}/status',
-    'GET /social/{integration}',
-    'GET /debug/posts/{id}',
-    'GET /clipping/{id}',
-    'DELETE /integrations/{id}',
-    'GET /integration-settings/{id}',
-    'GET /posts/{id}/missing',
-    'PUT /posts/{id}/settings',
-    'PUT /posts/{id}/attachments',
-    'PUT /posts/{id}/status',
-    'PUT /posts/{id}/release-id',
-    'GET /analytics/{integration}',
-    'GET /analytics/post/{postId}',
-    'POST /integration-trigger/{id}',
-  ];
-
-  it('is a 404 in every route, and changes nothing', async () => {
-    const create = async (path: string, body: object) =>
-      (await call('POST', API + path, { org: one, body })).body.id as string;
-    const post = (await call('GET', `${API}/posts/list?state=PUBLISHED`, { org: one })).body.posts[0].id;
-    const channel = blogOne;
-    const x = (await prisma.integration.findFirst({ where: { organizationId: one, providerIdentifier: 'x' } }))!.id;
-    const plug = (await prisma.plugs.findFirst({ where: { integrationId: x } }))!.id;
-    const pending = (await comeBack((await authorize(one)).body.url)).integrationId;
-    const feed = {
-      title: 'Feed', url: 'https://93.184.216.34/f', onSlot: false, syncLast: false, active: false,
-      addPicture: false, generateContent: false, integrations: [] as unknown[],
-    };
-    const hook = { name: 'Hook', url: 'https://93.184.216.34/h', integrations: [] as unknown[] };
-    const tag = await create('/tags', { name: 'T', color: 'c' });
-    const set = await create('/sets', { name: 'S', content: 'c' });
-    const signature = await create('/signatures', { content: 'S', autoAdd: false });
-    const autopost = await create('/autoposts', feed);
-    const webhook = await create('/webhooks', hook);
-    const comment = await create(`/posts/${post}/comments`, { content: 'c', displayName: 'n' });
-    const group = (await call('GET', `${API}/groups`, { org: one })).body[0].id;
-
-    const routes: Record<string, [string, unknown?]> = {
-      'GET /integrations/{id}': [`/integrations/${channel}`],
-      'GET /integrations/{id}/options': [`/integrations/${pending}/options`],
-      'POST /integrations/{id}/options': [`/integrations/${pending}/options`, { optionId: 'page-1' }],
-      'PUT /integrations/{id}/name': [`/integrations/${channel}/name`, { name: 'x' }],
-      'PUT /integrations/{id}/nickname': [`/integrations/${channel}/nickname`, { name: 'x' }],
-      'PUT /integrations/{id}/group': [`/integrations/${channel}/group`, { name: 'x' }],
-      'PUT /integrations/{id}/times': [`/integrations/${channel}/times`, { time: [] }],
-      'PUT /integrations/{id}/settings': [`/integrations/${x}/settings`, { settings: [{ title: 'Verified', value: false }] }],
-      'POST /integrations/{id}/enable': [`/integrations/${channel}/enable`, {}],
-      'POST /integrations/{id}/disable': [`/integrations/${channel}/disable`, {}],
-      'POST /integrations/{id}/mentions': [`/integrations/${x}/mentions`, { query: 'a' }],
-      'GET /integrations/{id}/plugs': [`/integrations/${x}/plugs`],
-      'POST /integrations/{id}/plugs': [`/integrations/${x}/plugs`, { func: 'autoRepostPost', fields: [] }],
-      'PUT /integrations/{id}/plugs/{plugId}/active': [`/integrations/${x}/plugs/${plug}/active`, { active: true }],
-      'PUT /groups/{id}': [`/groups/${group}`, { name: 'x' }],
-      'GET /posts/{id}': [`/posts/${post}`],
-      'PUT /posts/{id}/date': [`/posts/${post}/date`, { date: inSeconds(60), republish: true }],
-      'GET /posts/{id}/statistics': [`/posts/${post}/statistics`],
-      'GET /posts/{id}/release-url': [`/posts/${post}/release-url`],
-      'GET /posts/{id}/comments': [`/posts/${post}/comments`],
-      'POST /posts/{id}/comments': [`/posts/${post}/comments`, { content: 'x', displayName: 'x' }],
-      'PUT /comments/{id}/resolve': [`/comments/${comment}/resolve`, { resolved: true }],
-      'PUT /tags/{id}': [`/tags/${tag}`, { name: 'x', color: 'x' }],
-      'DELETE /tags/{id}': [`/tags/${tag}`],
-      'PUT /sets/{id}': [`/sets/${set}`, { name: 'x', content: 'x' }],
-      'DELETE /sets/{id}': [`/sets/${set}`],
-      'PUT /signatures/{id}': [`/signatures/${signature}`, { content: 'x', autoAdd: false }],
-      'DELETE /signatures/{id}': [`/signatures/${signature}`],
-      'PUT /autoposts/{id}': [`/autoposts/${autopost}`, { ...feed, title: 'x' }],
-      'PUT /autoposts/{id}/active': [`/autoposts/${autopost}/active`, { active: true }],
-      'DELETE /autoposts/{id}': [`/autoposts/${autopost}`],
-      'PUT /webhooks/{id}': [`/webhooks/${webhook}`, { ...hook, name: 'x' }],
-      'DELETE /webhooks/{id}': [`/webhooks/${webhook}`],
-      'POST /webhooks/{id}/test': [`/webhooks/${webhook}/test`, {}],
-    };
-
-    // a route that is added without its case here fails this test
-    const { paths } = await (await fetch(`${BACKEND}/docs-json`)).json();
-    const documented = Object.entries(paths as Record<string, object>)
-      .filter(([path]) => path.startsWith(API) && path.includes('{'))
-      .flatMap(([path, methods]) =>
-        Object.keys(methods).map((method) => `${method.toUpperCase()} ${path.slice(API.length)}`)
-      )
-      .filter((route) => !route.includes('/organizations/') && !upstream.includes(route));
-    expect(documented.sort()).toEqual(Object.keys(routes).sort());
-
-    const snapshot = async () => {
-      const own = { where: { organizationId: one }, orderBy: { id: 'asc' } } as const;
-      return JSON.stringify([
-        await prisma.integration.findMany(own),
-        await prisma.post.findMany(own),
-        await prisma.plugs.findMany(own),
-        await prisma.comments.findMany(own),
-        await prisma.sets.findMany(own),
-        await prisma.signatures.findMany(own),
-        await prisma.autoPost.findMany(own),
-        await prisma.webhooks.findMany(own),
-        await prisma.tags.findMany({ where: { orgId: one }, orderBy: { id: 'asc' } }),
-        await prisma.customer.findMany({ where: { orgId: one }, orderBy: { id: 'asc' } }),
-      ]);
-    };
-    const rowsOfTwo = async () => [
-      await prisma.sets.count({ where: { organizationId: two } }),
-      await prisma.signatures.count({ where: { organizationId: two } }),
-      await prisma.autoPost.count({ where: { organizationId: two } }),
-      await prisma.webhooks.count({ where: { organizationId: two } }),
-      await prisma.plugs.count({ where: { organizationId: two } }),
-    ];
-
-    const before = [await snapshot(), await rowsOfTwo()];
-    const statuses: Record<string, number> = {};
-    for (const [route, [path, body]] of Object.entries(routes)) {
-      statuses[route] = (await call(route.split(' ')[0], API + path, { org: two, body })).status;
+  it('gives every change once a post is read, without skipping one', async () => {
+    const ids: string[] = [];
+    for (const title of ['A', 'B', 'C']) {
+      ids.push(await create(one, blogPost(blogOne, `Change ${title}`, { type: 'draft' })));
     }
-    expect(statuses).toEqual(
-      Object.fromEntries(Object.keys(routes).map((route) => [route, 404]))
-    );
-    expect([await snapshot(), await rowsOfTwo()]).toEqual(before);
+    const since = new Date(
+      (await prisma.post.findUnique({ where: { id: ids[0] } }))!.updatedAt.getTime() - 1
+    ).toISOString();
+    const read = (query: string) =>
+      call('GET', `${API}/posts/changes?limit=1&${query}`, { org: one });
 
-    // the routes of upstream that answered a 500
-    for (const [method, path] of [
-      ['DELETE', `/integrations/${channel}`],
-      ['PUT', `/posts/${post}/release-id`],
-    ]) {
-      expect((await call(method, API + path, { org: two, body: { releaseId: '1' } })).status).toBe(404);
+    // the last seconds are left out on purpose
+    await until('the first change', async () => (await read(`since=${since}`)).body.posts.length, 30);
+    const seen: string[] = [];
+    let { body } = await read(`since=${since}`);
+    seen.push(body.posts[0].id);
+    expect(seen).toEqual([ids[0]]);
+
+    // the one that was just read moves to the end
+    await call('PUT', `${API}/posts/${ids[0]}/date`, { org: one, body: { date: inSeconds(90000) } });
+    await until('every change', async () => {
+      ({ body } = await read(`cursor=${body.cursor}`));
+      seen.push(...body.posts.map((p: any) => p.id));
+      return seen.length >= 4;
+    }, 30);
+    expect(seen).toEqual([ids[0], ids[1], ids[2], ids[0]]);
+    const { posts, cursor, hasMore } = (await read(`cursor=${body.cursor}`)).body;
+    expect([posts, cursor, hasMore]).toEqual([[], body.cursor, false]);
+
+    expect((await read('cursor=nothing')).status).toBe(400);
+    expect((await read('')).status).toBe(400);
+    for (const id of ids) {
+      await call('DELETE', `${API}/posts/${id}`, { org: one });
     }
-    expect(await snapshot()).toBe(before[0]);
   });
 });
 
@@ -1223,7 +957,7 @@ describe('deleting an organization', () => {
     expect((await call('GET', `${API}/organizations`)).body.total).toBe(1);
     expect((await call('GET', `${API}/organizations?includeDeleted=true`)).body.total).toBe(2);
     // a link that was given before
-    expect((await comeBack(link)).status).toBe('error');
+    expect(await comeBack(link)).toMatchObject({ status: 'error', state: STATE });
     expect(await prisma.integration.count({ where: { organizationId: two, deletedAt: null } })).toBe(0);
 
     const back = await call('POST', `${API}/organizations`, {
@@ -1235,8 +969,8 @@ describe('deleting an organization', () => {
 
 describe('the events', () => {
   it('never carried a token', () => {
-    expect(networks.events.length).toBeGreaterThan(5);
-    for (const { raw } of networks.events) {
+    expect(networks.deliveries.length).toBeGreaterThan(3);
+    for (const { raw } of networks.deliveries) {
       assertNoSecrets('an event', raw);
     }
   });

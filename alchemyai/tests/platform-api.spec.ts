@@ -1,19 +1,14 @@
 // The rules of the platform API that need no server: which address the browser
-// may go back to, what a failure says, and the signature of the events. The
-// rest is checked end to end in alchemyai/tests/e2e.
+// may go back to, what a failure says, and the signature
+// of the events. The rest is checked end to end in alchemyai/tests/e2e.
 import 'reflect-metadata';
 
 jest.mock('@gitroom/nestjs-libraries/redis/redis.service', () => ({
   ioRedis: new Map(),
 }));
-jest.mock('nestjs-temporal-core', () => ({ TemporalService: class {} }));
 jest.mock(
   '@gitroom/nestjs-libraries/platform/platform.posts.repository',
   () => ({ PlatformPostsRepository: class {} })
-);
-jest.mock(
-  '@gitroom/nestjs-libraries/platform/platform.organizations.repository',
-  () => ({ PlatformOrganizationsRepository: class {} })
 );
 
 import { PlatformConnectSession } from '@gitroom/nestjs-libraries/platform/platform.connect.session';
@@ -148,64 +143,25 @@ describe('what a failure says', () => {
 });
 
 describe('the events', () => {
-  const service = (start = jest.fn()) => ({
-    start,
-    events: new PlatformEventsService(
-      {
-        getForEvent: async () => ({
-          id: 'post',
-          orgId: 'org',
-          externalId: 'client',
-          state: 'ERROR',
-          group: 'group',
-          error: 'Too long',
-          errorCode: 'rejected',
-          releaseURL: null,
-          publishDate: new Date(0),
-          integration: { id: 'channel', identifier: 'x' },
-        }),
-      } as any,
-      { get: async () => ({ externalId: 'client' }) } as any,
-      { client: { getRawClient: () => ({ workflow: { start } }) } } as any
-    ),
-  });
-
-  it('are off until the address and the secret are set', async () => {
-    const { start, events } = service();
-    await events.postChanged('post');
-    process.env.CREATIA_EVENTS_URL = 'https://creatia.example/events';
-    await events.postChanged('post');
-    await events.channelNeedsReconnection('org', { id: 'c', providerIdentifier: 'x' });
-    expect(start).not.toHaveBeenCalled();
-  });
-
-  it('hide the token that a network repeats when a channel fails', async () => {
-    process.env.CREATIA_EVENTS_URL = 'https://creatia.example/events';
-    process.env.CREATIA_EVENTS_SECRET = 'secret';
-    const { start, events } = service();
-    await events.channelNeedsReconnection(
-      'org',
-      { id: 'c', providerIdentifier: 'facebook' },
-      `Malformed access token EAAB${'x'.repeat(60)}`
+  const service = () => {
+    const findMany = jest.fn(async (): Promise<unknown[]> => []);
+    const events = new PlatformEventsService(
+      { model: { platformEvent: { findMany, deleteMany: jest.fn() } } } as any,
+      {} as any,
+      {} as any
     );
-    const [event] = start.mock.calls[0][1].args;
-    expect(event).toMatchObject({
-      type: 'channel.reconnect_needed',
-      externalId: 'client',
-      error: 'Malformed access token [redacted]',
-    });
-  });
+    return { findMany, events };
+  };
 
-  // the post is already published when the event is made
-  it('never break the workflow that publishes', async () => {
+  it('do not even look at the database until the address and the secret are set', async () => {
+    const { findMany, events } = service();
+    await events.dispatch();
     process.env.CREATIA_EVENTS_URL = 'https://creatia.example/events';
+    await events.dispatch();
+    expect(findMany).not.toHaveBeenCalled();
     process.env.CREATIA_EVENTS_SECRET = 'secret';
-    const { events } = service(
-      jest.fn(async () => {
-        throw new Error('Temporal is down');
-      })
-    );
-    await expect(events.postChanged('post')).resolves.toBeUndefined();
+    await events.dispatch();
+    expect(findMany).toHaveBeenCalledTimes(1);
   });
 
   it('are signed over the timestamp and the body', () => {

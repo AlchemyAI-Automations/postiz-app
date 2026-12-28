@@ -1,65 +1,90 @@
 # Shared by the `.offload` recipe: throwaway services, fake settings and step reporting. Sourced, never run.
 # Nothing here is a real key: the networks are fake servers that alchemyai/tests/e2e starts in this container.
 export CI=1 NO_COLOR=1 NEXT_TELEMETRY_DISABLED=1 TZ=UTC
-export DATABASE_URL=postgresql://v:v@127.0.0.1:5432/postiz REDIS_URL=redis://127.0.0.1:6379
-export TEMPORAL_ADDRESS=127.0.0.1:7233 PORT=3000 BACKEND_INTERNAL_URL=http://127.0.0.1:3000
-export FRONTEND_URL=http://127.0.0.1:4200 MAIN_URL=http://127.0.0.1:4200 NEXT_PUBLIC_BACKEND_URL=http://127.0.0.1:3000
-export JWT_SECRET=only-for-verification IS_GENERAL=true NOT_SECURED=true API_LIMIT=1000
-export STORAGE_PROVIDER=local UPLOAD_DIRECTORY=/tmp/uploads NEXT_PUBLIC_UPLOAD_DIRECTORY=/uploads NEXT_PUBLIC_UPLOAD_STATIC_DIRECTORY=uploads
-export MEDIA_REFERENCE_DOMAINS=http://media.fake.test
-export FACEBOOK_APP_ID=fake-facebook-app FACEBOOK_APP_SECRET=fake-facebook-secret
-export TELEGRAM_TOKEN=1:fake-telegram-token TELEGRAM_BOT_NAME=fake_bot
-export EXTRA_NETWORKS=threads,bluesky
-export CREATIA_REDIRECT_ORIGINS=https://creatia.fake.test
-export CREATIA_EVENTS_URL=http://creatia.fake.test/api/postiz/events CREATIA_EVENTS_SECRET=fake-events-secret
-# The fake networks live in this container, a private address for the guard of Postiz.
-export DISABLE_SSRF_PROTECTION=true NODE_EXTRA_CA_CERTS=/tmp/fake-ca/ca.crt
+export DATABASE_URL=postgresql://v:v@127.0.0.1:5432/platform REDIS_URL=redis://127.0.0.1:6379
+export JWT_SECRET=only-for-verification
+export CREATIA_EVENTS_SECRET=fake-events-secret
 SCHEMA=libraries/nestjs-libraries/src/database/prisma/schema.prisma
 
 step() { # name, command…
   local name=$1 start=$SECONDS code=0; shift
   "$@" > "/tmp/$name.log" 2>&1 || code=$?
-  echo "$name: exit $code · $((SECONDS - start)) s · $(grep -vE '^\s*$' "/tmp/$name.log" | tail -1 | cut -c1-140)"
-  [ "$code" = 0 ] || { echo "$name" >> /tmp/failed; echo "--- $name"; tail -"${LINES_ON_ERROR:-80}" "/tmp/$name.log" | cut -c1-400; echo "---"; }
+  echo "$name: exit $code · $((SECONDS - start)) s · $(grep -vE '^\s*$|npm warn|WARN' "/tmp/$name.log" | tail -1 | cut -c1-140)"
+  [ "$code" = 0 ] || { echo "$name" >> /tmp/failed; echo "--- $name"; tail -"${LINES_ON_ERROR:-120}" "/tmp/$name.log" | cut -c1-400; echo "---"; }
   return 0
 }
 
 finish() {
-  grep -hE '^(Tests|Test Suites):' /tmp/fork-tests.log /tmp/platform-api.log 2>/dev/null
+  for name in fork-tests live-instance platform-api isolation publishing; do
+    [ ! -s "/tmp/$name.log" ] || echo "$name · $(grep -E '^Tests:' "/tmp/$name.log")"
+  done
   if [ -e /tmp/failed ]; then
-    [ ! -s /tmp/backend.log ] || { echo '--- backend'; grep -iE 'error|exception' /tmp/backend.log | tail -30 | cut -c1-300; }
-    [ ! -s /tmp/orchestrator.log ] || { echo '--- orchestrator'; grep -iE 'error|exception' /tmp/orchestrator.log | tail -30 | cut -c1-300; }
+    for name in platform live-head live-base; do
+      for part in backend orchestrator; do
+        [ ! -s "/tmp/$name-$part.log" ] || { echo "--- $name $part"; grep -iE 'error|exception' "/tmp/$name-$part.log" | grep -v 'Mapped {' | tail -15 | cut -c1-300; }
+      done
+    done
     echo "FAILED: $(sort -u /tmp/failed | tr '\n' ' ')"; exit 1
   fi
   echo "everything passed"
 }
 
-# The certificate of the fake networks: the processes of Postiz trust it through NODE_EXTRA_CA_CERTS.
+# The certificate of the fake networks: the servers trust it through NODE_EXTRA_CA_CERTS.
+NETWORKS='graph.facebook.com www.facebook.com api.x.com api.linkedin.com www.linkedin.com dub.fake.test media.fake.test
+creatia.fake.test hooks.fake.test feeds.fake.test lists.fake.test blog-one.fake.test blog-two.fake.test'
 fake_certificates() {
   mkdir -p /tmp/fake-ca && cd /tmp/fake-ca || return 1
   openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout ca.pvt -out ca.crt -subj '/CN=fake networks'
-  openssl req -newkey rsa:2048 -nodes -keyout server.pvt -out server.csr -subj '/CN=graph.facebook.com'
-  printf 'subjectAltName=DNS:graph.facebook.com,DNS:api.telegram.org\n' > san
+  openssl req -newkey rsa:2048 -nodes -keyout server.pvt -out server.csr -subj '/CN=fake.test'
+  printf 'subjectAltName=DNS:*.fake.test,IP:127.0.0.1' > san
+  for host in $NETWORKS; do printf ',DNS:%s' "$host" >> san; done
   openssl x509 -req -days 2 -in server.csr -CA ca.crt -CAkey ca.pvt -CAcreateserial -extfile san -out server.crt
 }
 (fake_certificates) > /tmp/certificates.log 2>&1 || { tail -20 /tmp/certificates.log; exit 1; }
+# 127.0.0.2 is the internet of this container (public.loopback.cjs); 127.0.0.1 is its private network.
+echo "127.0.0.2 $(echo $NETWORKS)" >> /etc/hosts
+echo '127.0.0.1 internal.fake.test' >> /etc/hosts
 
 service postgresql start > /tmp/postgres.log 2>&1
 for _ in $(seq 1 30); do su postgres -c "psql -qc 'select 1'" > /dev/null 2>&1 && break; sleep 1; done
-su postgres -c "psql -qc \"create role v login superuser password 'v'\" -c 'create database postiz owner v'" > /dev/null
+su postgres -c "psql -qc \"create role v login superuser password 'v'\" -c 'create database platform owner v' -c 'create database live_head owner v' -c 'create database live_base owner v'" > /dev/null
 redis-server --daemonize yes --save '' > /tmp/redis.log 2>&1
 
-# What production does on every deploy: `prisma db push` over a database with rows, without accepting a data loss.
-# The previous schema is the current one without the lines that only the platform API has.
-additive_schema() {
-  mkdir -p /tmp/previous
-  sed -e '/^model PlatformOrganization {/,/^}/d' -e '/PlatformOrganization?/d' "$SCHEMA" > /tmp/previous/schema.prisma
-  ! grep -q '^[^/]*PlatformOrganization' /tmp/previous/schema.prisma || { echo 'could not make the previous schema'; return 1; }
-  pnpm exec prisma db push --skip-generate --schema /tmp/previous/schema.prisma &&
-  PGPASSWORD=v psql -h 127.0.0.1 -U v -d postiz -qc "insert into \"Organization\" (id, name, \"updatedAt\") values ('before-the-platform', 'Before', now())" &&
-  pnpm exec prisma db push --skip-generate --schema "$SCHEMA" &&
-  PGPASSWORD=v psql -h 127.0.0.1 -U v -d postiz -tAc "select name from \"Organization\" where id = 'before-the-platform'" | grep -qx Before
+database() { echo "postgresql://v:v@127.0.0.1:5432/$1"; }
+sql() { PGPASSWORD=v psql -h 127.0.0.1 -U v -d "$1" -v ON_ERROR_STOP=1 -qtA "${@:2}"; }
+
+# What production does on the day of the deploy: a database made by the schema of origin/main, with a client, its
+# channels, scheduled and published posts and media, and `prisma db push` without accepting a data loss.
+upgrade_schema() {
+  local tables='"Organization" "User" "UserOrganization" "Integration" "Post" "Media" "Webhooks" "Tags" "Customer"' table name
+  for name in head base; do
+    (cd /base && DATABASE_URL=$(database live_$name) pnpm exec prisma db push --skip-generate --schema "$SCHEMA") &&
+    sql live_$name -v name=$name -f alchemyai/verify/live.seed.sql || return 1
+  done
+  columns() { sql live_head -c "select table_name, column_name, data_type from information_schema.columns where table_schema = 'public'" | LC_ALL=C sort; }
+  for table in $tables; do echo "$table"; sql live_head -c "select row_to_json(t) from $table t order by t.id"; done > /tmp/rows.before
+  columns > /tmp/columns.before
+  DATABASE_URL=$(database live_head) pnpm exec prisma db push --skip-generate --schema "$SCHEMA" &&
+  DATABASE_URL=$(database platform) pnpm exec prisma db push --skip-generate --schema "$SCHEMA" || return 1
+  columns > /tmp/columns.after
+  # nothing that existed is gone or has another type, and every row says the same
+  [ -z "$(LC_ALL=C comm -23 /tmp/columns.before /tmp/columns.after)" ] || { echo 'a column changed or disappeared:'; LC_ALL=C comm -23 /tmp/columns.before /tmp/columns.after; return 1; }
+  node -e '
+    const { execFileSync } = require("node:child_process");
+    const query = (sql) => execFileSync("psql", ["-h","127.0.0.1","-U","v","-d","live_head","-qtAc",sql], { env: { ...process.env, PGPASSWORD: "v" } }).toString();
+    let table, count = 0;
+    for (const line of require("node:fs").readFileSync("/tmp/rows.before", "utf8").split("\n").filter(Boolean)) {
+      if (line.startsWith("\"")) { table = line; continue; }
+      const before = JSON.parse(line), after = JSON.parse(query(`select row_to_json(t) from ${table} t where t.id = $x$${before.id}$x$`));
+      for (const key of Object.keys(before)) if (JSON.stringify(before[key]) !== JSON.stringify(after[key])) throw new Error(`${table} ${before.id} ${key} changed`);
+      count++;
+    }
+    if (count < 15) throw new Error("the seed is missing");
+    console.log(`${count} rows of origin/main kept`);
+  ' && echo "columns added: $(LC_ALL=C comm -13 /tmp/columns.before /tmp/columns.after | cut -d'|' -f1 | sort | uniq -c | tr -s ' ' | tr '\n' ',')"
 }
+
+build_base() { (cd /base && pnpm run build:backend && pnpm run build:orchestrator); }
 
 # Next writes this file when it builds. It is versioned nowhere and tsc needs it.
 frontend_types() {
@@ -67,16 +92,44 @@ frontend_types() {
   NODE_OPTIONS=--max-old-space-size=8192 pnpm exec tsc --noEmit --incremental false -p apps/frontend/tsconfig.json
 }
 
+# name, root, database, redis database, first port; the variables that only the platform has go before the call.
 serve() {
-  mkdir -p /tmp/uploads
-  echo '127.0.0.1 graph.facebook.com api.telegram.org media.fake.test creatia.fake.test blog-one.fake.test blog-two.fake.test' >> /etc/hosts
-  (temporal server start-dev --headless --log-level error --search-attribute organizationId=Text --search-attribute postId=Text > /tmp/temporal.log 2>&1 &)
+  local name=$1 root=$2 port=$5
+  local settings=(
+    DATABASE_URL="$(database "$3")" REDIS_URL="redis://127.0.0.1:6379/$4" TEMPORAL_ADDRESS=127.0.0.1:7233 TEMPORAL_NAMESPACE="$name"
+    PORT="$port" ORCHESTRATOR_PORT=$((port + 2)) BACKEND_INTERNAL_URL="http://127.0.0.1:$port" NEXT_PUBLIC_BACKEND_URL="http://127.0.0.1:$port"
+    FRONTEND_URL=http://127.0.0.1:4200 MAIN_URL=http://127.0.0.1:4200 IS_GENERAL=true NOT_SECURED=true API_LIMIT=1000 RUN_CRON=true
+    STORAGE_PROVIDER=local UPLOAD_DIRECTORY="/tmp/uploads-$name" NEXT_PUBLIC_UPLOAD_DIRECTORY=/uploads NEXT_PUBLIC_UPLOAD_STATIC_DIRECTORY=uploads
+    MEDIA_REFERENCE_DOMAINS=https://media.fake.test FACEBOOK_APP_ID=fake-facebook-app FACEBOOK_APP_SECRET=fake-facebook-secret
+    X_API_KEY=fake-x-key X_API_SECRET=fake-x-secret LINKEDIN_CLIENT_ID=fake-linkedin LINKEDIN_CLIENT_SECRET=fake-linkedin-secret
+    TELEGRAM_TOKEN=1:fake-telegram-token NODE_EXTRA_CA_CERTS=/tmp/fake-ca/ca.crt
+    NODE_OPTIONS="--require $PWD/alchemyai/verify/public.loopback.cjs"
+  )
+  mkdir -p "/tmp/uploads-$name"
+  temporal operator namespace create --namespace "$name" > /dev/null 2>&1
+  # started again by the tests that need a worker that is down (orchestrator.sh)
+  printf 'cd %q && exec env %s node --experimental-require-module dist/apps/orchestrator/src/main.js >> /tmp/%s-orchestrator.log 2>&1\n' \
+    "$root/apps/orchestrator" "$(printf '%q ' "${PLATFORM[@]}" "${settings[@]}")" "$name" > "/tmp/$name-orchestrator.sh"
+  (cd "$root/apps/backend" && env "${PLATFORM[@]}" "${settings[@]}" node --experimental-require-module dist/apps/backend/src/main.js > "/tmp/$name-backend.log" 2>&1 & echo $! > "/tmp/$name-backend.pid")
+  (bash "/tmp/$name-orchestrator.sh" & echo $! > "/tmp/$name-orchestrator.pid")
+}
+
+serve_all() {
+  env -u DATABASE_URL temporal server start-dev --headless --log-level error > /tmp/temporal.log 2>&1 &
   for _ in $(seq 1 60); do temporal operator cluster health > /dev/null 2>&1 && break; sleep 1; done
-  (cd apps/backend && node --experimental-require-module dist/apps/backend/src/main.js > /tmp/backend.log 2>&1 &)
-  (cd apps/orchestrator && node --experimental-require-module dist/apps/orchestrator/src/main.js > /tmp/orchestrator.log 2>&1 &)
-  for _ in $(seq 1 120); do
-    node -e 'Promise.all(["http://127.0.0.1:3000/", "http://127.0.0.1:3002/health"].map((u) => fetch(u))).then((r) => process.exit(r.every((x) => x.status < 500) ? 0 : 1)).catch(() => process.exit(1))' && { echo 'backend and orchestrator are up'; return 0; }
+  # The live instance: what runs today and this branch, both with none of the variables of Creatia.
+  PLATFORM=(-u CREATIA_EVENTS_SECRET)
+  serve live-base /base live_base 1 3200
+  serve live-head "$PWD" live_head 2 3100
+  PLATFORM=(
+    EXTRA_NETWORKS=threads,bluesky,listmonk,discord,lemmy CREATIA_REDIRECT_ORIGINS=https://creatia.fake.test
+    CREATIA_EVENTS_URL=http://creatia.fake.test/api/postiz/events CREATIA_EVENTS_SECRET=fake-events-secret
+    DUB_TOKEN=fake-dub-token DUB_API_ENDPOINT=https://dub.fake.test DUB_SHORT_LINK_DOMAIN=dub.fake.test
+  )
+  serve platform "$PWD" platform 3 3000
+  for _ in $(seq 1 150); do
+    node -e 'Promise.all([3000, 3002, 3100, 3102, 3200, 3202].map((p) => fetch(`http://127.0.0.1:${p}/${p % 100 ? "health/status" : ""}`))).then((r) => process.exit(r.every((x) => x.ok) ? 0 : 1)).catch(() => process.exit(1))' && { echo 'the three instances are up'; return 0; }
     sleep 1
   done
-  tail -40 /tmp/backend.log /tmp/orchestrator.log /tmp/temporal.log; return 1
+  tail -30 /tmp/*-backend.log /tmp/*-orchestrator.log /tmp/temporal.log; return 1
 }

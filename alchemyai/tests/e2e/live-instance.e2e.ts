@@ -1,0 +1,196 @@
+// The instance that is live today, on the day of the deploy: a database made by
+// origin/main, an organization that nobody created through the platform API and
+// none of the new variables. One instance runs origin/main and the other one
+// this branch, over the same data. Everything that leaves them has to be equal.
+import { Client } from 'pg';
+import { sign } from 'jsonwebtoken';
+import { FakeNetworks, FakeRequest } from './fake.networks';
+import { inSeconds, makePost, sleep, until } from './support';
+
+const networks = new FakeNetworks();
+const instances = {
+  base: { port: 3200, db: 'live_base' },
+  head: { port: 3100, db: 'live_head' },
+} as const;
+type Name = keyof typeof instances;
+const names = Object.keys(instances) as Name[];
+const clients = {} as Record<Name, Client>;
+
+const query = async (name: Name, sql: string, values: unknown[] = []) =>
+  (await clients[name].query(sql, values)).rows;
+
+const api = async (name: Name, method: string, path: string, body?: object) => {
+  const isPanel = !path.startsWith('/public');
+  const response = await fetch(`http://127.0.0.1:${instances[name].port}${path}`, {
+    method,
+    headers: {
+      ...(isPanel
+        ? { auth: sign({ id: 'user' }, process.env.JWT_SECRET!) }
+        : { Authorization: 'live-key' }),
+      'Content-Type': 'application/json',
+    },
+    body: body && JSON.stringify(body),
+  });
+  const text = await response.text();
+  return { status: response.status, body: text && JSON.parse(text) };
+};
+
+const create = async (name: Name, body: object): Promise<string> => {
+  const reply = await api(name, 'POST', '/public/v1/posts', body);
+  if (reply.status !== 201) {
+    throw new Error(`${name}: ${JSON.stringify(reply)}`);
+  }
+  return reply.body[0].postId;
+};
+
+const finished = (name: Name, ids: string[]) =>
+  until(
+    `the posts of ${name}`,
+    async () =>
+      (await query(name, `select id from "Post" where id = any($1) and state in ('PUBLISHED', 'ERROR')`, [ids])).length === ids.length,
+    140
+  );
+
+const image = (id: string, file: string) => ({ id, path: `https://media.fake.test/${file}.png` });
+
+// What each instance did, without what is different by chance: the name of the
+// instance, the ids, the dates and the numbers that the fake networks give
+const normalize = (name: Name, value: unknown) =>
+  JSON.stringify(value)
+    .replace(new RegExp(`(?<![a-z])${name}(?![a-z])`, 'g'), 'INSTANCE')
+    .replace(/\bc[a-z0-9]{24}\b/g, 'ID')
+    .replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, 'DATE')
+    .replace(/((?:_|%3A|share:|status\/|p\/|comment:|tweet_id\\*":\\*"|"(?:id|releaseId)\\*":\\*"))\d+/g, '$1N');
+
+const ownRequests = (name: Name) =>
+  networks.requests.filter(
+    (request) =>
+      request.path.includes(name) ||
+      request.query.get('access_token')?.startsWith(name) ||
+      String(request.headers.authorization).includes(name) ||
+      request.raw.includes(`${name}-`)
+  );
+
+const describeRequest = ({ host, method, path, query: params, raw }: FakeRequest) => ({
+  request: `${method} ${host}${path}`,
+  params: Object.fromEntries([...params].filter(([key]) => key !== 'creation_id')),
+  body: raw && raw.startsWith('{') ? JSON.parse(raw) : raw,
+});
+
+beforeAll(async () => {
+  await networks.start();
+  for (const name of names) {
+    clients[name] = new Client({ connectionString: process.env.DATABASE_URL!.replace(/[^/]+$/, instances[name].db) });
+    await clients[name].connect();
+  }
+});
+afterAll(async () => {
+  await networks.stop();
+  for (const name of names) {
+    await clients[name].end();
+  }
+});
+
+it('publishes, fails, moves and warns exactly like origin/main', async () => {
+  const text = (name: Name, what: string) => `${name}- ${what}`;
+  const run = async (name: Name) => {
+    // X and LinkedIn with their comments, the two of Meta with pictures
+    const thread = (channel: string, what: string, settings = {}) => {
+      const body = makePost(channel, text(name, what), settings, { tags: [{ value: 'News', label: 'News' }] });
+      body.posts[0].value.push({ content: `<p>${text(name, 'comment')}</p>`, image: [] });
+      return body;
+    };
+    const ids = [
+      await create(name, thread('x', 'tweet', { who_can_reply_post: 'everyone' })),
+      await create(name, thread('linkedin', 'share')),
+      await create(name, makePost('facebook', text(name, 'album'), { post_type: 'post' }, {}, [image('media-1', 'own'), image('media-2', 'other')])),
+      await create(name, makePost('facebook', text(name, 'story'), { post_type: 'story' }, {}, [image('media-1', 'own')])),
+      await create(name, makePost('instagram', text(name, 'photo'), { post_type: 'post' }, {}, [image('media-1', 'own')])),
+      await create(name, makePost('facebook', text(name, 'REJECTED'), { post_type: 'post' })),
+    ];
+    // the one that was scheduled before the deploy goes out now, from the panel
+    const moved = await api(name, 'PUT', '/posts/scheduled/date', { date: inSeconds(5), action: 'schedule' });
+    expect([name, moved.status]).toEqual([name, 200]);
+    ids.push('scheduled');
+    // moved twice before it is due
+    const late = await create(name, makePost('facebook', text(name, 'moved'), { post_type: 'post' }, { type: 'schedule', date: inSeconds(3600) }));
+    await api(name, 'PUT', `/posts/${late}/date`, { date: inSeconds(1800), action: 'schedule' });
+    await api(name, 'PUT', `/posts/${late}/date`, { date: inSeconds(6), action: 'schedule' });
+    ids.push(late);
+    // deleted, a draft and one for later: these never go out
+    const gone = await create(name, makePost('facebook', text(name, 'deleted'), { post_type: 'post' }, { type: 'schedule', date: inSeconds(6) }));
+    await api(name, 'DELETE', `/public/v1/posts/${gone}`);
+    await create(name, makePost('facebook', text(name, 'draft'), { post_type: 'post' }, { type: 'draft' }));
+    await finished(name, ids);
+
+    // at the end, because it leaves the channel disconnected
+    const expired = await create(name, makePost('instagram', text(name, 'EXPIRED'), { post_type: 'post' }, {}, [image('media-1', 'own')]));
+    await finished(name, [expired]);
+    await sleep(4000);
+  };
+
+  networks.on(({ raw, query: params, path }) =>
+    raw.includes('REJECTED') && path.endsWith('/feed')
+      ? { status: 400, body: { error: { message: '(#200) no', code: 200 } } }
+      : params.get('caption')?.includes('EXPIRED')
+      ? { status: 400, body: { error: { message: 'REVOKED_ACCESS_TOKEN', code: 190 } } }
+      : undefined
+  );
+  await Promise.all(names.map(run));
+
+  const transcript = async (name: Name) => ({
+    // each post goes its own way, so the order between them is chance
+    requests: ownRequests(name)
+      .map((request) => normalize(name, describeRequest(request)))
+      .sort(),
+    posts: (
+      await query(name, `select "integrationId", content, state, "releaseURL", "releaseId", settings, image, "intervalInDays", "deletedAt" is not null as deleted,
+        case when error like '{%' then error::json->'cause'->>'type' || ': ' || coalesce(error::json->'cause'->'failure'->>'message', '') else error end as error
+        from "Post"`)
+    )
+      .map((row) => normalize(name, row))
+      .sort(),
+    channels: (
+      await query(name, `select id, "internalId", "providerIdentifier", token, "refreshToken", disabled, "refreshNeeded", "inBetweenSteps", "deletedAt" from "Integration" order by id`)
+    ).map((row) => normalize(name, row)),
+    notifications: (await query(name, `select content from "Notifications"`)).map((row) => normalize(name, row)).sort(),
+    webhooks: networks
+      .to('hooks.fake.test', 'POST', `/${name}`)
+      .map(({ raw }) => normalize(name, JSON.parse(raw)))
+      .sort(),
+    list: normalize(name, (await api(name, 'GET', '/public/v1/integrations')).body.map(({ refreshNeeded, inBetweenSteps, tokenExpiration, ...channel }: any) => channel)),
+  });
+  const base = await transcript('base');
+  const head = await transcript('head');
+  expect(head).toEqual(base);
+
+  // and it is not equal because nothing happened
+  const count = (what: string) => base.requests.filter((request) => request.includes(what)).length;
+  expect({
+    tweets: count('POST api.x.com/2/tweets'),
+    shares: count('POST api.linkedin.com/rest/posts'),
+    comments: count('POST api.linkedin.com/rest/socialActions'),
+    feed: count('INSTANCE-page/feed'),
+    stories: count('/photo_stories'),
+    instagram: count('/media_publish'),
+  }).toEqual({ tweets: 2, shares: 1, comments: 1, feed: 4, stories: 1, instagram: 1 });
+  expect(base.webhooks.length).toBe(7);
+  expect(base.posts.filter((post) => post.includes('"state":"PUBLISHED"')).length).toBeGreaterThanOrEqual(8);
+  expect(base.channels.filter((channel) => channel.includes('"refreshNeeded":true'))).toHaveLength(1);
+});
+
+it('writes nothing of the platform', async () => {
+  expect(await query('head', `select (select count(*) from "PlatformEvent")::int as events, (select count(*) from "PlatformOrganization")::int as organizations`)).toEqual([
+    { events: 0, organizations: 0 },
+  ]);
+  expect(networks.to('creatia.fake.test')).toEqual([]);
+});
+
+it('says that the platform is not configured, and nothing else changes', async () => {
+  const { status, body } = await api('head', 'POST', '/public/v1/integrations/authorize', {
+    integration: 'facebook',
+    redirectUrl: 'https://creatia.fake.test/',
+    state: 'state-that-creatia-made-up',
+  });
+  expect([status, body.code]).toEqual([400, 'redirect_not_allowed']);
+});
