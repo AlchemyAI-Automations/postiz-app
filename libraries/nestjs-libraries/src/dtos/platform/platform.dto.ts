@@ -186,12 +186,3 @@ export class ListPlatformPostChangesDto extends PageDto {
   @MaxLength(200)
   since: string;
 }
-
-export class ChangePlatformPostDateDto {
-  @IsDateString()
-  date: string;
-
-  @IsOptional()
-  @IsBoolean()
-  republish?: boolean;
-}

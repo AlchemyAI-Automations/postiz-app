@@ -9,10 +9,7 @@ import {
   CreatePublicCommentDto,
   ResolveCommentDto,
 } from '@gitroom/nestjs-libraries/dtos/comments/add.comment.dto';
-import {
-  ChangePlatformPostDateDto,
-  ListPlatformPostsDto,
-} from '@gitroom/nestjs-libraries/dtos/platform/platform.dto';
+import { ListPlatformPostsDto } from '@gitroom/nestjs-libraries/dtos/platform/platform.dto';
 
 // The state of the posts and what the panel does with one that already exists
 @PlatformController()
@@ -58,15 +55,6 @@ export class PlatformPostsController {
   @Get('/posts/:id')
   get(@GetOrgFromRequest() org: Organization, @Param('id') id: string) {
     return this._posts.get(org.id, id);
-  }
-
-  @Put('/posts/:id/date')
-  changeDate(
-    @GetOrgFromRequest() org: Organization,
-    @Param('id') id: string,
-    @Body() body: ChangePlatformPostDateDto
-  ) {
-    return this._posts.changeDate(org.id, id, body);
   }
 
   @Get('/posts/:id/statistics')

@@ -33,10 +33,6 @@ const select = {
 } satisfies Prisma.PostSelect;
 
 type PostRow = Prisma.PostGetPayload<{ select: typeof select }>;
-export type PostSchedule = Pick<
-  PostRow,
-  'state' | 'publishDate' | 'releaseId' | 'releaseURL'
->;
 
 export type ChangesPosition = { updatedAt: Date; id: string };
 
@@ -135,19 +131,5 @@ export class PlatformPostsRepository {
       select,
     });
     return row ? this.describe(row) : null;
-  }
-
-  // Only while the post is as it was seen. False when it changed meanwhile
-  async reschedule(
-    organizationId: string,
-    id: string,
-    { state, publishDate }: PostSchedule,
-    data: PostSchedule
-  ) {
-    const { count } = await this._post.model.post.updateMany({
-      where: { id, organizationId, state, publishDate, deletedAt: null },
-      data,
-    });
-    return !!count;
   }
 }
