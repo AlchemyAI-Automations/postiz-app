@@ -50,7 +50,7 @@ reset() {
   echo sha256:old000000000 | tee "$WORK/running" > "${IMAGES}_latest"
   echo 200 > "$WORK/api"
   printf 'postiz-redis\npostiz-app\n' > "$WORK/containers"
-  rm -f "$WORK/meanwhile" "$WORK/health" "$WORK/blind" "$WORK/broken"
+  rm -f "$WORK/meanwhile" "$WORK/health" "$WORK/blind" "$WORK/broken" "$WORK/vps/.deployed-image"
 }
 still_old() { grep -qx sha256:old000000000 "${IMAGES}_latest"; }
 check() { if eval "$2"; then echo "ok: $1"; else cat "$WORK/out"; echo "FAILED: $1 ($2)"; exit 1; fi; }
@@ -95,6 +95,19 @@ refuses 'without a way back there is no deploy'
 check 'without a way back there is no deploy' 'grep -q "no se pudo leer que imagen corre" "$WORK/out" && ! grep -qE "compose|pull" "$WORK/calls"'
 
 reset
+echo postiz-redis > "$WORK/containers"
+refuses 'posts without a container are not a first installation'
+check 'posts without a container are not a first installation' 'grep -q "no es una primera instalacion" "$WORK/out" && ! grep -qE "compose|pull" "$WORK/calls"'
+
+reset
+# the last one failed and its image is the one that runs: what comes back is the last one that was deployed
+echo sha256:old000000000 > "$WORK/vps/.deployed-image"
+echo sha256:rejected0000 > "$WORK/running"
+echo NOT_SERVING > "$WORK/health"
+refuses 'a second failure does not bring back the image of the first one'
+check 'nor does its rollback' 'grep -qx sha256:old000000000 "$(ls -t "$WORK"/images/postiz-app_rollback-* | head -1)"'
+
+reset
 echo NOT_SERVING > "$WORK/health"
 refuses 'a Temporal that is not serving stops it'
 check 'a Temporal that is not serving stops it' 'grep -q "temporal no responde" "$WORK/out" && grep -qx sha256:old000000000 "$WORK/running"'
@@ -103,7 +116,7 @@ reset
 q "insert into \"Integration\" (id, \"internalId\", \"organizationId\", name, \"providerIdentifier\", type, token, \"updatedAt\", disabled) values ('lonely', 'l', 'live', 'n', 'pinterest', 'social', 't', now(), true)"
 echo "psql -h 127.0.0.1 -U v -d postiz -qc 'update \"Integration\" set disabled = false'" > "$WORK/meanwhile"
 refuses 'a network that was turned on meanwhile and has no worker is not a deploy'
-check 'and it says which one, and how to go back' 'grep -q "nadie atiende: pinterest \." "$WORK/out" && grep -q "Para volver: ./deploy.sh rollback-" "$WORK/out"'
+check 'and it says which one, and the only way to go back' 'grep -q "nadie atiende: pinterest \." "$WORK/out" && grep -q "Para volver, solo ./deploy.sh rollback-.*Nunca con docker compose" "$WORK/out"'
 q "delete from \"Integration\" where id = 'lonely'"
 
 reset
@@ -123,6 +136,7 @@ reset
 echo "echo sha256:other0000000 > '$WORK/images/postiz-app_candidate'" > "$WORK/meanwhile"
 deploy || { cat "$WORK/out"; exit 1; }
 check 'with the API and every queue it is deployed, after a backup' 'grep -q "Desplegado" "$WORK/out" && [ "$(ls "$WORK"/vps/backups | wc -l)" -ge 1 ]'
+check 'it is written down as the one to come back to' 'grep -qx sha256:pulled000000 "$WORK/vps/.deployed-image"'
 check 'it is the image that it downloaded, and compose does not look for another' 'grep -qx sha256:pulled000000 "$WORK/running" && grep -qx sha256:pulled000000 "${IMAGES}_latest" && grep -q "compose up -d --pull never postiz" "$WORK/calls"'
 
 ROLLBACK=$(grep -o 'rollback-[0-9]*-[0-9]*' "$WORK/out" | head -1)
@@ -134,6 +148,7 @@ check 'the step it leaves out is still the only one in package.json' \
 
 reset
 echo postiz-redis > "$WORK/containers"
+q 'truncate "Post" cascade' 2> /dev/null
 deploy || { cat "$WORK/out"; exit 1; }
 check 'the first installation has nothing to go back to' 'grep -q "primera instalacion" "$WORK/out" && ! grep -q "tag .* postiz-app:rollback" "$WORK/calls"'
 echo 'deploy.sh: all checks passed'

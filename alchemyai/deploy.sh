@@ -13,6 +13,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 IMG=ghcr.io/alchemyai-automations/postiz-app
 CANDIDATE=postiz-app:candidate
+DEPLOYED=.deployed-image
 TARGET=${1:-latest}
 DB=alchemyai-db
 log() { printf '[deploy %s] %s\n' "$(date -u +%H:%M:%S)" "$*"; }
@@ -71,24 +72,34 @@ docker exec "$DB" pg_dump -U alchemyai -d postiz --no-owner | gzip > "backups/po
 chmod 600 "backups/postiz-db-$STAMP.sql.gz"
 log "respaldo: backups/postiz-db-$STAMP.sql.gz"
 
-# 3. Imagen actual etiquetada para rollback. Solo la primera instalacion no tiene
+# 3. A que imagen se vuelve: la ultima que termino en «Desplegado», y si no esta anotada, la que corre. La que corre pudo
+# quedar de un intento que fallo
 containers=$(docker ps -a --format '{{.Names}}') || stop "docker no dice que contenedores hay."
 previous=
 if grep -qx postiz-app <<< "$containers"; then
-  previous=$(docker inspect postiz-app -f '{{.Image}}') || stop "no se pudo leer que imagen corre."
-  docker tag "$previous" "postiz-app:rollback-$STAMP" || stop "no se pudo etiquetar la imagen que corre: no habria como volver."
+  if [ -s "$DEPLOYED" ]; then
+    previous=$(cat "$DEPLOYED")
+  else
+    previous=$(docker inspect postiz-app -f '{{.Image}}') || stop "no se pudo leer que imagen corre."
+  fi
+  docker tag "$previous" "postiz-app:rollback-$STAMP" || stop "no se pudo etiquetar la imagen ${previous:7:12}: no habria como volver."
   log "rollback disponible: ./deploy.sh rollback-$STAMP"
 else
+  posts=$(psql_postiz 'SELECT count(*) FROM "Post";') || stop "no se pudo preguntar cuantos posts hay."
+  [ "$posts" = 0 ] || stop "la base tiene $posts posts y no hay contenedor postiz-app: no es una primera instalacion, y no se sabe a que imagen volver."
   log "primera instalacion: no hay imagen a la cual volver"
 fi
-back="Para volver: ./deploy.sh rollback-$STAMP"
-[ -n "$previous" ] || back="No hay version anterior a la cual volver."
-# compose levanta :latest. Si esto no termina en «Desplegado», vuelve a ser la imagen de antes
+# compose levanta :latest. Si esto no termina en «Desplegado», es otra vez la de antes. Y si la nueva ya arranco, su
+# esquema esta en la base: solo el rollback de este script arranca la de antes sin sincronizar el suyo
 is_deployed=
-restore_latest() {
-  [ -n "$is_deployed" ] || [ -z "$previous" ] || docker tag "$previous" "$IMG:latest" || log "OJO: $IMG:latest no volvio a la imagen de antes."
+is_switched=
+on_exit() {
+  [ -z "$is_deployed" ] || return 0
+  if [ -z "$previous" ]; then log "No hay version anterior a la cual volver."; return 0; fi
+  docker tag "$previous" "$IMG:latest" || log "OJO: $IMG:latest no volvio a la imagen de antes."
+  [ -z "$is_switched" ] || log "Para volver, solo ./deploy.sh rollback-$STAMP. Nunca con docker compose: ver «Volver atras» en ALCHEMYAI.md."
 }
-trap restore_latest EXIT
+trap on_exit EXIT
 trap 'exit 1' HUP INT TERM
 
 # 4. Imagen nueva. Se usa su id: una etiqueta la puede mover otro, y la de candidata solo evita que alguien la limpie
@@ -121,10 +132,11 @@ temporal_serves || stop "temporal no responde tras 180 s."
 
 # 6. El cambio
 check_overdue
+is_switched=1
 docker tag "$want" "$IMG:latest"
 docker compose up -d --pull never postiz
 running=$(docker inspect postiz-app -f '{{.Image}}')
-[ "$running" = "$want" ] || stop "postiz-app corre ${running:7:12}, se esperaba ${want:7:12}. $back"
+[ "$running" = "$want" ] || stop "postiz-app corre ${running:7:12}, se esperaba ${want:7:12}."
 host=$(docker exec postiz-app hostname)
 
 # 7. Sin workers la API contesta y no se publica nada. La API se revisa al final otra vez: pudo caerse mientras tanto
@@ -133,14 +145,15 @@ for i in $(seq 1 120); do
   if api_answers; then
     missing=$(missing_queues)
     if [ -z "$missing" ] && api_answers; then
+      echo "$want" > "$DEPLOYED"
       is_deployed=1
       log "Desplegado."
       exit 0
     fi
   elif [ "$(docker logs postiz-app 2>&1 | grep -c 'accept-data-loss')" != 0 ]; then
     docker logs postiz-app 2>&1 | grep -A6 'There might be data loss' | grep -v 'postgresql://' | head -12
-    stop "prisma db push se detuvo por esa advertencia de perdida de datos. No la aceptes. $back"
+    stop "prisma db push se detuvo por esa advertencia de perdida de datos. No la aceptes."
   fi
   sleep 5
 done
-stop "NO esta desplegado tras 10 minutos: la API no contesta, o nadie atiende: ${missing:-nada falta}. Revisa docker logs postiz-app y docker exec postiz-app pm2 logs orchestrator. $back"
+stop "NO esta desplegado tras 10 minutos: la API no contesta, o nadie atiende: ${missing:-nada falta}. Revisa docker logs postiz-app y docker exec postiz-app pm2 logs orchestrator."
