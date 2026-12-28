@@ -9,7 +9,7 @@ SCHEMA=libraries/nestjs-libraries/src/database/prisma/schema.prisma
 step() { # name, command…
   local name=$1 start=$SECONDS code=0; shift
   "$@" > "/tmp/$name.log" 2>&1 || code=$?
-  echo "$name: exit $code · $((SECONDS - start)) s · $(grep -vE '^\s*$|npm warn|WARN' "/tmp/$name.log" | tail -1 | cut -c1-140)"
+  echo "$name: exit $code · $((SECONDS - start)) s · $(grep -vE '^\s*$|npm warn|WARN|^Force exiting|^Ran all|^Time:|^Snapshots:' "/tmp/$name.log" | tail -1 | cut -c1-140)"
   [ "$code" = 0 ] || { echo "$name" >> /tmp/failed; echo "--- $name"; tail -"${LINES_ON_ERROR:-120}" "/tmp/$name.log" | cut -c1-400; echo "---"; }
   return 0
 }
