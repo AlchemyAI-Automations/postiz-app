@@ -732,6 +732,7 @@ export class IntegrationRepository {
             customer: {
               connect: {
                 id: group,
+                orgId: org, // AlchemyAI: scoped, upstream takes any group id
               },
             },
           },
