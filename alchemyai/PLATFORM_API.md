@@ -22,7 +22,7 @@ What Creatia uses to run Postiz without its panel. It lives under `/public/v1`, 
 
 **Authentication.** `Authorization: <api key>` with the key of the super admin organization, and `X-Postiz-Org: <organization id>` to act as a client. The header works on every route, uploads included. Without it the call acts on the super admin organization itself, so send it on everything that is not `/organizations` or `/platform`.
 
-An organization is the super admin one when it has a user with `isSuperAdmin` and no other member with the role `ADMIN` or `SUPERADMIN`. Its key can act as any client: keep it on the server. An application with OAuth (`pos_…`) gets a 403 in every route of this document: the person who approved it never agreed to them.
+An organization is the super admin one when it has a user with `isSuperAdmin` and no other member with the role `ADMIN` or `SUPERADMIN`. Its key can act as any client: keep it on the server. An application with OAuth (`pos_…`) gets a 403 in the routes that this fork adds: the person who approved it never agreed to them. The ones of upstream (`GET /integrations`, `POST /posts`, `PUT /posts/:id/status`, the uploads…) answer it as always, for its own organization.
 
 **Errors.** `{ "msg": "...", "code": "..." }`. `code` is only there when the caller can do something about it.
 
@@ -113,7 +113,7 @@ To resume:
 1. `GET /posts/list?state=QUEUE&endDate=<now>`. There is something only if the service was down: put each one in draft (`PUT /posts/:id/status` with `{ "status": "draft" }`), or it goes out late as soon as its channel is on.
 2. `POST /integrations/:id/enable` the saved channels, and only those: the client had others off.
 3. `PUT /autoposts/:id/active` with `{ "active": true }` the saved ones. A 503 means that it did not start: repeat it.
-4. `GET /posts/list?state=ERROR&startDate=<when it began>`. The ones with `channel_disabled` are what did not go out. Each one goes out again with `PUT /posts/:id/date` and `"republish": true`, if the person wants it.
+4. `GET /posts/list?state=ERROR&updatedSince=<when it began>`. Not by `startDate`: a post that repeats has the date of its first time. The ones with `channel_disabled` are what did not go out. Each one goes out again with `PUT /posts/:id/date` and `"republish": true`, if the person wants it.
 5. One with `intervalInDays` **stopped repeating**, so it always needs step 4, with the next date of its series.
 
 What is scheduled for after the pause needs nothing.
@@ -205,7 +205,7 @@ Errors of the request itself: 400 `redirect_not_allowed`; 400 `network_not_avail
 
 `{ "state": "the one of the session that is open" }`. Answers the channel, like `GET /integrations/:id`.
 
-The link of `authorize` works in any browser, so somebody can send theirs to another person, who then connects their account to a client that is not theirs. Postiz cannot see it, because the person only signs in on Creatia. So **a new channel does nothing until this call**: it is `disabled` with `confirmed: false`, nothing uses its credentials, and it takes no posts. One that nobody confirms in 24 hours cannot be confirmed anymore, and is discarded with its tokens the next time that anybody connects.
+The link of `authorize` works in any browser, so somebody can send theirs to another person, who then connects their account to a client that is not theirs. Postiz cannot see it, because the person only signs in on Creatia. So **a new channel does nothing until this call**: it is `disabled` with `confirmed: false`, nothing uses its credentials, and it takes no posts, not even the drafts of an autopost for every channel. One that nobody confirms in 24 hours cannot be confirmed anymore, and is discarded with its tokens the next time that anybody connects.
 
 - Take `state` from the session of the person, never from the address. When it is not the one of the connection, or the day passed, the answer is 409 `state_mismatch`, and there is nothing to clean up.
 - Confirming twice is fine.
@@ -227,15 +227,17 @@ After `status=select`: the pages, accounts, locations or channels that the login
 
 `not_granted` means that the page was left out in the permissions of the platform: connect again and include it. The tokens that the platforms put in these lists are never returned.
 
+Until its page is chosen, a channel takes no posts.
+
 409 `not_confirmed` before `confirm`, 409 `selection_not_needed` when the channel is already finished, 409 `channel_reconnect_needed` when the network refuses the login. An empty list is a person without pages.
 
 ### `POST /integrations/:id/options`
 
 `{ "optionId": "1029…" }`. Answers the channel, like `GET /integrations/:id`.
 
-**Use the `id` of the answer from then on.** A page that already was a channel keeps that channel, with its posts and off if it was off, and the one of this connection disappears.
+**Use the `id` of the answer from then on.** A page that already was a channel keeps that channel, with its posts and off if it was off, and the one of this connection disappears. Choosing never turns a channel on.
 
-404 when it is not in the list, 400 `option_not_granted`, 400 `network_error` when the platform refuses it, 409 `already_connected` when that account is another channel, of another network, of this organization.
+404 when it is not in the list, 400 `option_not_granted`, 400 `network_error` when the platform refuses it or does not give that account (nothing changed, try again), 409 `already_connected` when that account is another channel, of another network, of this organization.
 
 ### `POST /integrations/connect-fields`
 
@@ -301,6 +303,7 @@ Creating, editing and deleting is the public API of upstream (`POST /posts`, `PU
 
 - `type` has to be `draft`, `schedule`, `now` or `update`, and `update` needs the `id` of a post of that organization. `inter` is a whole number of days.
 - A media that belongs to another organization is a 404, in the attachments and in the covers of the settings.
+- A channel that cannot take posts is a 400, here and in `POST /posts/validate`: it does not exist, it belongs to another organization, it was deleted, nobody confirmed it, or [its page was not chosen yet](#get-integrationsidoptions).
 - **Send one channel per request.** With several, they are written one after the other. The body, the posts and the media are checked before the first one, but if the database fails in the middle, the first ones stay scheduled and their ids are not in the answer.
 
 There is one post per channel. `group` is the post with its thread, and `batchId` joins the ones that were created together.
@@ -312,6 +315,7 @@ There is one post per channel. `group` is the post with its thread, and `batchId
 | `state` | `QUEUE`, `PUBLISHED`, `ERROR`, `DRAFT`, separated by commas |
 | `integration` | Channel ids, separated by commas |
 | `startDate`, `endDate` | By publish date |
+| `updatedSince` | What changed since then, such as what failed |
 | `group`, `batch` | |
 | `page` (from 0), `limit` (50, up to 200) | |
 
@@ -361,7 +365,8 @@ With `state: "ERROR"` and a `releaseURL`, the post is live and what failed came 
 `PUT /posts/:id/date` never publishes a second time by accident:
 
 - 409 `republish_required` when the post was already sent (`PUBLISHED` or `ERROR`). With `republish` it is published once more.
-- 409 `post_changed` when the post is going out: from a minute before its date until its result, also with `republish`. And when anything changed its state or its date since it was read. Read it again and decide with its result.
+- 409 `post_changed` when the post is going out: from two minutes before its date until its result, also with `republish`. And when something else is moving it, or changed its state or its date meanwhile. Read it again and decide with its result.
+- 503 when Temporal did not confirm it. The post keeps the date and the state that it had: repeat it. Until then, one that repeats may have lost its next times.
 - One that stays in `QUEUE` long after its date has the same answer. Put it in draft first (`PUT /posts/:id/status`), then change its date and schedule it.
 
 The routes of upstream do not have this protection. `PUT /posts/:id/status` with `schedule`, and `POST /posts` with the `id` of a post that was published, **publish it again**.
@@ -386,7 +391,7 @@ With the engine of upstream (`post.workflow.v1.1.2.ts`), the same for every orga
 | `/tags` | `{ "name": "News", "color": "#00f" }` | A post takes tags by name: `"tags": [{ "value": "News", "label": "News" }]`. One that does not exist is ignored |
 | `/sets` | `{ "name": "Launch", "content": "…" }` | `content` is text that Postiz does not read |
 | `/signatures` | `{ "content": "…", "autoAdd": true }` | Only one has `autoAdd`. Postiz does not add it to the posts of the API: Creatia does |
-| `/autoposts` | `{ "title", "url", "integrations": [{ "id" }], "active", "content", "onSlot", "syncLast", "addPicture", "generateContent", "lastUrl"? }` | Reads the feed every hour and makes **drafts**. `generateContent` and `addPicture` use the OpenAI key of Postiz. With no `lastUrl`, the newest item of the feed is taken right away |
+| `/autoposts` | `{ "title", "url", "integrations": [{ "id" }], "active", "content", "onSlot", "syncLast", "addPicture", "generateContent", "lastUrl"? }` | Reads the feed every hour and makes **drafts**. `generateContent` and `addPicture` use the OpenAI key of Postiz. With no `lastUrl`, the newest item of the feed is taken right away. With `active`, a 503 means that it did not start: a new one was not created, and one that was there has the changes, repeat it |
 | `PUT /autoposts/:id/active` | `{ "active": true }` | 503 when it did not start: repeat it |
 | `POST /autoposts/test-feed` | `{ "url": "https://…" }` | `{ "success": true, "url", "date", "description" }` or `{ "success": false }` |
 | `/webhooks` | `{ "name", "url", "integrations": [{ "id" }] }` | For the client: called when a post is published, not signed, and the same one can arrive twice |

@@ -31,10 +31,10 @@ Al sincronizar con upstream hay que conservarlas todas.
 | `apps/backend/src/api/routes/no.auth.integrations.controller.ts` | `@UseInterceptors(PlatformConnectInterceptor)` y `markWrongAccount` en `connectSocialMedia`. El error de conexión se escribe en el log pasado por `redactForClient`. | El navegador regresa a Creatia con el resultado y con el motivo. El error completo trae las credenciales. |
 | `apps/frontend/src/components/launches/continue.integration.tsx` | Sigue `platformRedirect`. Si la persona cancela en X (`denied`), lo manda como error y sin código. | El navegador regresa a Creatia. En una conexión del panel, nadie intenta entrar con un código vacío. |
 | `apps/orchestrator/src/activities/post.activity.ts` | Pasa la organización al buscar los medios y el post del webhook. | Con una organización por cliente, los ids de otra cruzaban datos. |
-| `libraries/nestjs-libraries/src/database/prisma/integrations/integration.service.ts` | Con `platformConnection()`, `createOrUpdateIntegration` guarda por `PlatformConnecting`. `needsPageSelection` reconoce el canal de Creatia que espera su página. `markWrongAccount` en `migrateIntegration`. | Baja, confirmación y dos conexiones a la vez. Para las demás conexiones es el código de upstream. |
-| `libraries/nestjs-libraries/src/database/prisma/integrations/integration.repository.ts` | El token nuevo se copia a los otros canales del mismo inicio de sesión solo dentro de la organización, y uno de refresco vacío no reemplaza al que había. `getIntegrationById` no da un canal sin confirmar. Al elegir una página que ya era un canal apagado, sigue apagado. Los grupos, solo de la misma organización. | Upstream copia las credenciales a cualquier organización con esa cuenta. Nada usa las credenciales de alguien que nadie confirmó. Un cliente en pausa no vuelve a publicar por conectarse otra vez. |
-| `libraries/nestjs-libraries/src/database/prisma/posts/posts.repository.ts` | `getPostByForWebhookId` y `editTag` filtran por organización. `curatedError` es público. | Upstream manda en el webhook el post de cualquiera, y edita la etiqueta de cualquiera. |
-| `libraries/nestjs-libraries/src/database/prisma/posts/posts.service.ts` | `assertOwnReferences`: los posts, los medios y las portadas de toda la petición son de la organización, antes de escribir el primer canal. Rechaza canales borrados. `updateMedia` recibe la organización. Editar ajustes o adjuntos conserva `intervalInDays`. `getStatistics` recibe `onlyOwn`, y `createPublicComment`, `skipCaptcha`. | Aislamiento. Upstream quitaba la repetición al editar. Las estadísticas de la API son solo de los enlaces del cliente. |
+| `libraries/nestjs-libraries/src/database/prisma/integrations/integration.service.ts` | Con `platformConnection()`, `createOrUpdateIntegration` guarda por `PlatformConnecting`. `needsPageSelection` reconoce el canal de Creatia que espera su página. `markWrongAccount` en `migrateIntegration`. `saveProviderPage` exige que la red devuelva la cuenta elegida. | Baja, confirmación y dos conexiones a la vez. Para las demás conexiones es el código de upstream. Un error de la red guardaba un canal con id `undefined`. |
+| `libraries/nestjs-libraries/src/database/prisma/integrations/integration.repository.ts` | El token nuevo se copia a los otros canales del mismo inicio de sesión solo dentro de la organización, y uno de refresco vacío no reemplaza al que había. `getIntegrationById` no da un canal sin confirmar. `getIntegrationsList` y `needsToBeRefreshed` tampoco, salvo que se pida para mostrarlo. Elegir página no prende un canal, y si ya era otro canal, los posts pasan a ese en vez de borrarse. Los grupos, solo de la misma organización. | Upstream copia las credenciales a cualquier organización con esa cuenta. Nada usa las credenciales de alguien que nadie confirmó. Un cliente en pausa no vuelve a publicar por conectarse otra vez. |
+| `libraries/nestjs-libraries/src/database/prisma/posts/posts.repository.ts` | `getPostByForWebhookId` y `editTag` filtran por organización, y el webhook encuentra un post publicado aunque luego fallara un comentario. `curatedError` es público. `changeState` guarda en `Errors` solo los campos de `errorBodyFields`. | Upstream manda en el webhook el post de cualquiera, y edita la etiqueta de cualquiera. En `Errors.body` quedaba el canal con sus tokens. |
+| `libraries/nestjs-libraries/src/database/prisma/posts/posts.service.ts` | `assertOwnReferences`: los posts, los medios y las portadas de toda la petición son de la organización, antes de escribir el primer canal. Rechaza canales borrados y los que no tienen página elegida. `updateMedia` recibe la organización. Editar ajustes o adjuntos conserva `intervalInDays`. `getStatistics` recibe `onlyOwn`, y `createPublicComment`, `skipCaptcha`. | Aislamiento. Upstream quitaba la repetición al editar. Las estadísticas de la API son solo de los enlaces del cliente. |
 | `libraries/nestjs-libraries/src/short-linking/short.link.service.ts`, `short-linking.interface.ts`, `providers/dub.ts` | `ownLinksStatistics`: solo los enlaces de la organización (`tenantId` de Dub). | Bastaba con escribir el enlace de otro cliente para ver sus clics. |
 | `libraries/nestjs-libraries/src/database/prisma/database.module.ts` | `...platformProviders`. | API de plataforma. |
 
@@ -70,7 +70,7 @@ Los clientes no abren Postiz: Creatia lo maneja por API. Cada ruta, sus errores,
 Al sincronizar con upstream, además de conservar la tabla:
 
 - **Consulta nueva por un id que manda quien llama:** con `organizationId`. Upstream tiene una organización por persona; aquí hay una por cliente, y lo que allá es un descuido aquí cruza clientes.
-- **Versión nueva del workflow de posts:** revisar que «How a post goes out» siga siendo cierto, y las llaves de `PlatformPostsService.changeDate`, que usa `startWorkflow`.
+- **Versión nueva del workflow de posts:** cambiar el nombre en `PlatformPostsService.replaceWorkflow`, que lo arranca igual que `PostsService.startWorkflow` (ese no dice cuando falla), y revisar que «How a post goes out» siga siendo cierto.
 - **Cambio en `connectSocialMedia`:** la API usa ese mismo método y las llaves de Redis `organization:`, `login:` y `refresh:`. Si upstream cambia sus nombres, las conexiones de Creatia fallan y la prueba lo dice.
 - **Cambio en cómo se guarda `Post.error`:** revisar `platform.post.error.ts`, que lo convierte en `errorCode`.
 - **Red nueva:** descomentarla en `integration.manager.ts` y agregar sus variables en `platform.networks.service.ts`. Si faltan, sale como no configurada. Antes de ofrecerla, revisar que identifique la cuenta con algo único en toda la red, y que no comparta un bot entre clientes. Si no cumple, va en `unsafeNetworks`.
@@ -84,7 +84,7 @@ Al sincronizar con upstream, además de conservar la tabla:
 | `schema` | `prisma db push` sobre una base hecha con el esquema de `origin/main`, con datos: no cambia ni una tabla, una columna, un índice o una fila de las que había |
 | `build-*`, `types-frontend` | Compilar backend y orquestador, y los tipos del frontend |
 | `fork-tests` | Las pruebas que no necesitan servicios |
-| `deploy-script` | `deploy.sh`: cada revisión que falla lo detiene, la imagen rechazada no queda en `:latest`, y sin la API o sin un worker por red no dice que desplegó |
+| `deploy-script` | `deploy.sh`: uno a la vez, cada revisión que falla lo detiene, la imagen rechazada no queda en `:latest`, y sin la API o sin un worker por red no dice que desplegó |
 | `publishing` | Un post de la organización de siempre y uno de un cliente de Creatia salen una sola vez en cada una de las cuatro redes, cada uno con su cuenta. Mover, pausar y enterarse de los cambios |
 | `version` | Lo que programó `origin/main` sale con esta versión, y al revés, como en un rollback |
 | `platform-api`, `isolation` | Las rutas, y que ningún cliente ni aplicación con OAuth llegue a lo de otro |
@@ -143,13 +143,15 @@ El build de `main` publica `ghcr.io/alchemyai-automations/postiz-app:latest` y `
 ./deploy.sh rollback-<stamp>   # volver a la imagen anterior, sin tocar la base
 ```
 
-El script hace esto, en orden, y se detiene en lo primero que falle:
+El script corre uno a la vez (`.deploy.lock`) y hace esto, en orden. Se detiene en lo primero que falle, y si no terminó en «Desplegado» deja `:latest` en la imagen de antes:
 1. Revisa que no haya posts vencidos en cola y anota qué redes tienen canales conectados.
-2. Respalda la base y etiqueta la imagen actual para poder volver.
-3. Descarga la imagen nueva con su propia etiqueta (`postiz-app:candidate`). `:latest`, que es la que levanta compose, sigue siendo la que corre.
+2. Respalda la base y etiqueta la imagen actual para poder volver. Si hay un contenedor y no se puede etiquetar su imagen, no sigue. Solo una primera instalación, sin contenedor, sigue sin ella.
+3. Descarga la imagen nueva y anota su id, que es lo que usa de ahí en adelante. `:latest`, que es la que levanta compose, sigue siendo la que corre.
 4. Levanta Temporal y espera a que responda.
-5. Revisa otra vez los posts vencidos, cambia `:latest` y levanta la app.
+5. Revisa otra vez los posts vencidos, cambia `:latest` y levanta la app sin descargar nada.
 6. Espera a que la API responda y a que el contenedor nuevo atienda la cola de `main` y la de cada red conectada. Hasta entonces no dice «Desplegado».
+
+Si se detiene después del paso 5, la app nueva sigue corriendo: el script dice cómo volver.
 
 Si `prisma db push` se detiene por una advertencia de pérdida de datos, el script la muestra y no la acepta solo. Un canal conectado de una red que esta imagen ya no trae también lo detiene: ese canal no puede publicar, hay que apagarlo.
 
