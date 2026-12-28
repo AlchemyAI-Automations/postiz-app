@@ -6,8 +6,7 @@ export const CONNECT_TTL_SECONDS = 3600;
 // hours on the platform still returns to Creatia, with `link_expired`
 const RETURN_TTL_SECONDS = 24 * 3600;
 
-// Everything about one attempt to connect, in one record. The callback takes
-// it out of Redis before doing anything else, so it works once.
+// Everything about one attempt to connect, in one record that works once
 export type Authorization = {
   orgId: string;
   // the network whose callback has to answer
@@ -22,8 +21,6 @@ export type ReturnAddress = {
   integration: string;
   redirectUrl: string;
   state: string;
-  // the callback is being processed
-  isClaimed?: boolean;
   // already decided: loading the callback again gives the same
   resultUrl?: string;
 };
@@ -94,11 +91,21 @@ export class PlatformConnectSession {
     return true;
   }
 
-  // Reading it removes it: of two callbacks with one state, one gets it
-  async claim(state: string): Promise<Authorization | null> {
-    return JSON.parse(
-      (await ioRedis.getdel(`platformAuthorization:${state}`)) || 'null'
-    );
+  // Of the callbacks with one state, the first one is the only one that gets
+  // in, before anything else happens. The others are told since when: whether
+  // it has a result, or never will, is not decided by reading twice.
+  async claim(
+    state: string
+  ): Promise<{ claimedAt: number } | { authorization: Authorization | null }> {
+    const key = `platformClaim:${state}`;
+    if (!(await ioRedis.set(key, Date.now(), 'EX', RETURN_TTL_SECONDS, 'NX'))) {
+      return { claimedAt: Number(await ioRedis.get(key)) };
+    }
+    return {
+      authorization: JSON.parse(
+        (await ioRedis.getdel(`platformAuthorization:${state}`)) || 'null'
+      ),
+    };
   }
 
   async getReturnAddress(state: unknown): Promise<ReturnAddress | null> {

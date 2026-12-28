@@ -30,6 +30,7 @@ import { getSsrfSafeDispatcher } from '@gitroom/nestjs-libraries/dtos/webhooks/s
 import { ThrottlerRealIpGuard } from '@gitroom/nestjs-libraries/throttler/throttler.provider';
 import { PermissionsService } from '@gitroom/backend/services/auth/permissions/permissions.service';
 import { redactForClient } from '@gitroom/nestjs-libraries/platform/platform.post.error';
+import { markWrongAccount } from '@gitroom/nestjs-libraries/platform/platform.gate';
 import { PlatformConnectInterceptor } from '@gitroom/backend/public-api/platform/platform.connect.interceptor';
 
 @ApiTags('Integrations')
@@ -162,6 +163,7 @@ export class NoAuthIntegrationsController {
               expiresIn: auth.expiresIn,
             });
           } catch (err: any) {
+            markWrongAccount(); // AlchemyAI
             return res({
               error: err.message,
               accessToken: '',
@@ -325,16 +327,6 @@ export class NoAuthIntegrationsController {
             : undefined)
       );
 
-    // AlchemyAI: this state can choose the page of this channel, and no other
-    if (createUpdate.inBetweenSteps) {
-      await ioRedis.set(
-        `pendingChannel:${body.state}`,
-        createUpdate.id,
-        'EX',
-        3600
-      );
-    }
-
     this._refreshIntegrationService
       .startRefreshWorkflow(org.id, createUpdate.id, integrationProvider)
       .catch((err) => {
@@ -402,11 +394,6 @@ export class NoAuthIntegrationsController {
     const organization = await ioRedis.get(`organization:${body.state}`);
     if (!organization) {
       throw new Error('Organization not found');
-    }
-
-    // AlchemyAI
-    if ((await ioRedis.get(`pendingChannel:${body.state}`)) !== id) {
-      throw new HttpException('Integration not found', 404);
     }
 
     const org = await this._organizationService.getOrgById(organization);

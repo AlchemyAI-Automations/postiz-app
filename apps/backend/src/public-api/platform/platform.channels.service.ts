@@ -3,6 +3,7 @@ import { Organization } from '@prisma/client';
 import { IntegrationManager } from '@gitroom/nestjs-libraries/integrations/integration.manager';
 import { IntegrationService } from '@gitroom/nestjs-libraries/database/prisma/integrations/integration.service';
 import { IntegrationsController } from '@gitroom/backend/api/routes/integrations.controller';
+import { PlatformConnecting } from '@gitroom/nestjs-libraries/platform/platform.connecting';
 import { connectionState } from '@gitroom/nestjs-libraries/platform/platform.connection.state';
 import { redactForClient } from '@gitroom/nestjs-libraries/platform/platform.post.error';
 import {
@@ -30,6 +31,7 @@ export class PlatformChannelsService {
   constructor(
     private _integrationService: IntegrationService,
     private _integrationManager: IntegrationManager,
+    private _connecting: PlatformConnecting,
     private _panel: IntegrationsController
   ) {}
 
@@ -43,6 +45,18 @@ export class PlatformChannelsService {
       throw new HttpException({ msg: 'Integration not found' }, 404);
     }
     return channel;
+  }
+
+  async assertConfirmed(id: string) {
+    if (!(await this._connecting.isConfirmed(id))) {
+      throw new HttpException(
+        {
+          msg: 'Confirm first who connected this channel',
+          code: 'not_confirmed',
+        },
+        409
+      );
+    }
   }
 
   needsSelection(channel: Awaited<ReturnType<PlatformChannelsService['load']>>) {
@@ -68,6 +82,7 @@ export class PlatformChannelsService {
       profile: channel.profile,
       picture: channel.picture,
       disabled: channel.disabled,
+      confirmed: await this._connecting.isConfirmed(channel.id),
       ...connectionState(channel, this.needsSelection(channel)),
       customer: channel.customer
         ? { id: channel.customer.id, name: channel.customer.name }
@@ -82,6 +97,7 @@ export class PlatformChannelsService {
 
   async setEnabled(org: Organization, id: string, enabled: boolean) {
     await this.load(org.id, id);
+    await this.assertConfirmed(id);
     await (enabled
       ? this._panel.enableChannel(org, id)
       : this._panel.disableChannel(org, id));

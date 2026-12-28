@@ -53,6 +53,13 @@ export class ConnectFieldsDto {
   refresh?: string;
 }
 
+export class ConfirmChannelDto {
+  // the one of the session that is open, not the one of the address
+  @IsDefined()
+  @IsString()
+  state: string;
+}
+
 export class ChooseOptionDto {
   @IsDefined()
   @IsString()

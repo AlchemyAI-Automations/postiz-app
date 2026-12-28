@@ -27,6 +27,7 @@ import { PlugDto } from '@gitroom/nestjs-libraries/dtos/plugs/plug.dto';
 import {
   AuthorizeChannelDto,
   ChooseOptionDto,
+  ConfirmChannelDto,
   ConnectFieldsDto,
 } from '@gitroom/nestjs-libraries/dtos/platform/platform.connections.dto';
 import {
@@ -97,6 +98,16 @@ export class PlatformChannelsController {
   @Get('/integrations/:id')
   getChannel(@GetOrgFromRequest() org: Organization, @Param('id') id: string) {
     return this._channels.get(org.id, id);
+  }
+
+  @Post('/integrations/:id/confirm')
+  @HttpCode(200)
+  confirm(
+    @GetOrgFromRequest() org: Organization,
+    @Param('id') id: string,
+    @Body() body: ConfirmChannelDto
+  ) {
+    return this._connections.confirm(org, id, body.state);
   }
 
   @Get('/integrations/:id/options')

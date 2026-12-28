@@ -17,7 +17,10 @@ import {
   ReturnAddress,
 } from '@gitroom/nestjs-libraries/platform/platform.connect.session';
 import { PlatformOrganizationsService } from '@gitroom/nestjs-libraries/platform/platform.organizations.service';
-import { runPlatformConnection } from '@gitroom/nestjs-libraries/platform/platform.connecting';
+import {
+  platformConnection,
+  runPlatformConnection,
+} from '@gitroom/nestjs-libraries/platform/platform.gate';
 import { redactForClient } from '@gitroom/nestjs-libraries/platform/platform.post.error';
 
 type ConnectedChannel = {
@@ -36,7 +39,9 @@ const WAIT_SECONDS = 25;
 // only while the callback runs.
 export async function withCallbackState<T>(
   { orgId, codeVerifier, refresh }: Omit<Authorization, 'provider'>,
-  callback: (state: string) => Promise<T>
+  callback: (state: string) => Promise<T>,
+  // the one of Creatia, when a browser is connecting
+  creatiaState?: string
 ): Promise<T> {
   const state = makeSecureId(43);
   const keys = {
@@ -50,9 +55,12 @@ export async function withCallbackState<T>(
         await ioRedis.set(key, value, 'EX', CALLBACK_TTL_SECONDS);
       }
     }
-    return await runPlatformConnection(makeSecureId(16), () => callback(state));
+    return await runPlatformConnection(
+      { attempt: makeSecureId(16), state: creatiaState },
+      () => callback(state)
+    );
   } finally {
-    await ioRedis.del(...Object.keys(keys), `pendingChannel:${state}`);
+    await ioRedis.del(...Object.keys(keys));
   }
 }
 
@@ -91,25 +99,29 @@ export class PlatformConnectInterceptor implements NestInterceptor {
     }
 
     // Before anything else, a cancellation included
-    const authorization = await this._session.claim(state);
-    if (!authorization) {
-      return { platformRedirect: await this.waitForResult(state) };
+    const claim = await this._session.claim(state);
+    if ('claimedAt' in claim) {
+      return {
+        platformRedirect: await this.waitForResult(state, claim.claimedAt),
+      };
     }
-    await this._session.saveReturnAddress(state, {
-      ...returnAddress,
-      isClaimed: true,
-    });
 
-    const result = await this.connect(request, authorization, next).catch(
-      (err) => {
-        console.error(
-          `Could not connect ${returnAddress.integration} for Creatia: ${redactForClient(
-            String(err?.message || err)
-          )}`
-        );
-        return this.describeError(authorization, err);
-      }
-    );
+    const { authorization } = claim;
+    const result: Record<string, string> = authorization
+      ? await this.connect(
+          request,
+          authorization,
+          returnAddress.state,
+          next
+        ).catch((err) => {
+          console.error(
+            `Could not connect ${returnAddress.integration} for Creatia: ${redactForClient(
+              String(err?.message || err)
+            )}`
+          );
+          return this.describeError(err);
+        })
+      : { status: 'error', error: 'link_expired' };
     return { platformRedirect: await this.finish(state, returnAddress, result) };
   }
 
@@ -123,30 +135,31 @@ export class PlatformConnectInterceptor implements NestInterceptor {
     return resultUrl;
   }
 
-  // The same callback twice (a reload): the second one waits for the first
-  private async waitForResult(state: string) {
-    for (let second = 0; second < WAIT_SECONDS; second++) {
+  // The same callback twice (a reload): the second one waits for the first,
+  // and never says that it failed while it goes on
+  private async waitForResult(state: string, claimedAt: number) {
+    for (let second = 0; ; second++) {
       const current = (await this._session.getReturnAddress(state))!;
       if (current.resultUrl) {
         return current.resultUrl;
       }
-      if (!current.isClaimed) {
-        return this.finish(state, current, {
+      if (Date.now() - claimedAt > CALLBACK_TTL_SECONDS * 1000) {
+        return this._session.resultUrl(current, {
           status: 'error',
-          error: 'link_expired',
+          error: 'connect_failed',
         });
+      }
+      if (second === WAIT_SECONDS) {
+        return this._session.resultUrl(current, { status: 'processing' });
       }
       await timer(1000);
     }
-    return this._session.resultUrl(
-      (await this._session.getReturnAddress(state))!,
-      { status: 'error', error: 'link_expired' }
-    );
   }
 
   private async connect(
     request: Request,
     authorization: Authorization,
+    creatiaState: string,
     next: CallHandler
   ): Promise<Record<string, string>> {
     // the person said no on the platform
@@ -160,10 +173,18 @@ export class PlatformConnectInterceptor implements NestInterceptor {
     }
 
     await this._organizations.assertCanConnect(authorization.orgId);
-    const channel = await withCallbackState(authorization, (state) => {
-      request.body.state = state;
-      return lastValueFrom(next.handle()) as Promise<ConnectedChannel>;
-    });
+    const channel = await withCallbackState(
+      authorization,
+      (state) => {
+        request.body.state = state;
+        return lastValueFrom(next.handle()).catch((err) => {
+          throw platformConnection()?.isWrongAccount
+            ? new HttpException({ msg: err?.message, code: 'wrong_account' }, 409)
+            : err;
+        }) as Promise<ConnectedChannel>;
+      },
+      creatiaState
+    );
 
     if (channel.inBetweenSteps && Array.isArray(channel.pages)) {
       await this._session.saveOptions(channel.id, channel.pages);
@@ -175,23 +196,15 @@ export class PlatformConnectInterceptor implements NestInterceptor {
     };
   }
 
-  private describeError(
-    { refresh }: Authorization,
-    err: unknown
-  ): Record<string, string> {
-    const code =
-      err instanceof HttpException && (err.getResponse() as any)?.code;
+  private describeError(err: unknown): Record<string, string> {
+    const { code, msg } = ((err instanceof HttpException &&
+      err.getResponse()) || {}) as { code?: string; msg?: string };
     // the texts that upstream writes for the person who is connecting
-    const message = err instanceof NotEnoughScopes ? err.message : '';
-    // connecting again, the page or account of the channel is not among the
-    // ones of this login, or the login is another one
-    const isWrongAccount =
-      !!refresh &&
-      /not found|needs to be refreshed|connect the same account/i.test(message);
+    const message = err instanceof NotEnoughScopes ? err.message : code && msg;
 
     return {
       status: 'error',
-      error: code || (isWrongAccount ? 'wrong_account' : 'connect_failed'),
+      error: code || 'connect_failed',
       ...(message ? { message: redactForClient(message) } : {}),
     };
   }

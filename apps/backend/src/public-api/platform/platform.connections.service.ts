@@ -16,6 +16,7 @@ import {
   SubscriptionException,
 } from '@gitroom/backend/services/auth/permissions/permission.exception.class';
 import { withCallbackState } from '@gitroom/backend/public-api/platform/platform.connect.interceptor';
+import { PlatformConnecting } from '@gitroom/nestjs-libraries/platform/platform.connecting';
 import { PlatformOrganizationsService } from '@gitroom/nestjs-libraries/platform/platform.organizations.service';
 import {
   NetworkType,
@@ -53,6 +54,7 @@ export class PlatformConnectionsService {
     private _integrationManager: IntegrationManager,
     private _integrationService: IntegrationService,
     private _permissionsService: PermissionsService,
+    private _connecting: PlatformConnecting,
     private _panel: IntegrationsController,
     private _callback: NoAuthIntegrationsController
   ) {}
@@ -127,6 +129,17 @@ export class PlatformConnectionsService {
     await this._organizations.assertCanConnect(org.id);
     this._session.assertRedirectAllowed(body.redirectUrl);
     await this.network(body.integration, 'oauth');
+    // MIGRATE_PROVIDERS moves a channel to another network outside of the
+    // transaction that connects it: the panel does it, a client does not
+    if (this._integrationManager.getMigrationTarget(body.integration)) {
+      throw new HttpException(
+        {
+          msg: 'This network is being replaced by another one, connect that one as a new channel',
+          code: 'network_replaced',
+        },
+        409
+      );
+    }
     const channel = await this.reconnected(
       org.id,
       body.integration,
@@ -134,12 +147,8 @@ export class PlatformConnectionsService {
     );
     await this.assertPlanAllows(org, channel?.internalId);
 
-    // a network being replaced by another one (MIGRATE_PROVIDERS) reconnects
-    // through the new one, like in the panel
     const provider = this._integrationManager.getSocialIntegration(
-      (channel &&
-        this._integrationManager.getMigrationTarget(body.integration)) ||
-        body.integration
+      body.integration
     );
     const { url, state, codeVerifier } = await this._channels.onPlatform(
       async () => this.withStrongState(await provider.generateAuthUrl())
@@ -231,8 +240,24 @@ export class PlatformConnectionsService {
     return this._channels.get(org.id, id);
   }
 
+  // The answer to `status=connected` or `select`: nothing works before it
+  async confirm(org: Organization, id: string, state: string) {
+    await this._channels.load(org.id, id);
+    if (!(await this._connecting.confirm(org.id, id, state))) {
+      throw new HttpException(
+        {
+          msg: 'This channel was connected with another state',
+          code: 'state_mismatch',
+        },
+        409
+      );
+    }
+    return this._channels.get(org.id, id);
+  }
+
   private async loadOptions(org: Organization, id: string) {
     const channel = await this._channels.load(org.id, id);
+    await this._channels.assertConfirmed(id);
     if (!channel.inBetweenSteps && !this._channels.needsSelection(channel)) {
       throw new HttpException(
         {

@@ -34,11 +34,12 @@ import {
   EncryptionService,
   integrationEncryptedFields,
 } from '@gitroom/nestjs-libraries/services/encryption.service';
+import { PlatformConnecting } from '@gitroom/nestjs-libraries/platform/platform.connecting';
 import {
   isPendingChannel,
-  pendingInternalId,
+  markWrongAccount,
   platformConnection,
-} from '@gitroom/nestjs-libraries/platform/platform.connecting';
+} from '@gitroom/nestjs-libraries/platform/platform.gate';
 
 dayjs.extend(utc);
 
@@ -53,7 +54,8 @@ export class IntegrationService {
     @Inject(forwardRef(() => RefreshIntegrationService))
     private _refreshIntegrationService: RefreshIntegrationService,
     private _temporalService: TemporalService,
-    private _encryptionService: EncryptionService
+    private _encryptionService: EncryptionService,
+    private _platformConnecting: PlatformConnecting
   ) {}
 
   async changeActiveCron(orgId: string) {
@@ -136,53 +138,42 @@ export class IntegrationService {
           })
       : undefined;
 
-    // AlchemyAI: a connection of Creatia that still has to choose its page is
-    // a channel of its own, with the login as its root
-    const attempt = platformConnection()?.attempt;
-    if (attempt && isBetweenSteps) {
-      rootInternalId = rootInternalId || internalId;
-      internalId = pendingInternalId(attempt);
-    }
+    const save = (
+      repository: IntegrationRepository,
+      internalId: string,
+      rootInternalId?: string
+    ) =>
+      repository.createOrUpdateIntegration(
+      additionalSettings,
+      oneTimeToken,
+      org,
+      name,
+      uploadedPicture,
+      type,
+      internalId,
+      provider,
+      token,
+      refreshToken,
+      expiresIn,
+      username,
+      isBetweenSteps,
+      refresh,
+      timezone,
+      customInstanceDetails,
+      rootInternalId,
+      expectedRootInternalId
+    );
 
-    const save = async (repository: IntegrationRepository) => {
-      // AlchemyAI: two networks can give the same id, and saving it would turn
-      // a working channel into one of the other network
-      const existing =
-        attempt &&
-        (await repository.getIntegrationByInternalId(org, internalId));
-      if (existing && existing.providerIdentifier !== provider) {
-        throw new NotEnoughScopes(
-          'This account is already connected as another channel'
-        );
-      }
-
-      return repository.createOrUpdateIntegration(
-        additionalSettings,
-        oneTimeToken,
-        org,
-        name,
-        uploadedPicture,
-        type,
-        internalId,
-        provider,
-        token,
-        refreshToken,
-        expiresIn,
-        username,
-        isBetweenSteps,
-        refresh,
-        timezone,
-        customInstanceDetails,
-        rootInternalId,
-        expectedRootInternalId
-      );
-    };
-
-    // AlchemyAI: a renewal of the tokens (it has an expected root) never
-    // connects a channel, anything else has to find the organization open
-    return expectedRootInternalId === undefined
-      ? this._integrationRepository.connecting(org, save)
-      : save(this._integrationRepository);
+    // AlchemyAI: a connection that Creatia started has its own rules
+    return platformConnection()
+      ? this._platformConnecting.save(
+          org,
+          provider,
+          { internalId, rootInternalId },
+          isBetweenSteps,
+          save as Parameters<PlatformConnecting['save']>[4]
+        )
+      : save(this._integrationRepository, internalId, rootInternalId);
   }
 
   updateIntegrationGroup(org: string, id: string, group: string) {
@@ -214,7 +205,6 @@ export class IntegrationService {
     return (
       !!provider?.pageRequiredToPost &&
       (integration.inBetweenSteps ||
-        isPendingChannel(integration.internalId) || // AlchemyAI
         (!!integration.rootInternalId &&
           integration.internalId === integration.rootInternalId &&
           !provider.isPageId?.(integration.internalId)))
@@ -280,6 +270,7 @@ export class IntegrationService {
     newProvider: string,
     auth: { id: string; username: string }
   ) {
+    markWrongAccount(); // AlchemyAI: for a client this never migrates
     const existing = await this._integrationRepository.getIntegrationByInternalId(
       org,
       oldInternalId
@@ -337,6 +328,7 @@ export class IntegrationService {
   ) {
     const sources = this._integrationManager.getMigrationSources(newProvider);
     if (
+      !!platformConnection() || // AlchemyAI
       !sources.length ||
       this._integrationManager.getSocialIntegration(newProvider).isBetweenSteps
     ) {
@@ -524,10 +516,8 @@ export class IntegrationService {
       org,
       String(getIntegrationInformation.id)
     );
-    // AlchemyAI: only while the organization is open
-    const saved = await this._integrationRepository.connecting(
-      org,
-      (repository) => repository.updateIntegration(
+    const save = (repository: IntegrationRepository) =>
+      repository.updateIntegration(
       id,
       {
         picture: getIntegrationInformation.picture,
@@ -539,7 +529,11 @@ export class IntegrationService {
         profile: getIntegrationInformation.username,
       },
       getIntegration
-    ));
+    );
+    // AlchemyAI: only the channels of Creatia wait with an id like that
+    const saved = await (isPendingChannel(getIntegration.internalId)
+      ? this._platformConnecting.open(org, save)
+      : save(this._integrationRepository));
 
     if (!saved) {
       throw new HttpException('Invalid request', HttpStatus.BAD_REQUEST);
@@ -808,8 +802,7 @@ export class IntegrationService {
       data.integration
     );
 
-    // AlchemyAI: nor through a channel that was deleted
-    if (!getIntegration || getIntegration.deletedAt || !originalIntegration) {
+    if (!getIntegration || !originalIntegration) {
       return;
     }
 
