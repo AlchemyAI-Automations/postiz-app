@@ -13,11 +13,6 @@ import { Organization } from '@prisma/client';
 import { GetOrgFromRequest } from '@gitroom/nestjs-libraries/user/org.from.request';
 import { IntegrationManager } from '@gitroom/nestjs-libraries/integrations/integration.manager';
 import { IntegrationService } from '@gitroom/nestjs-libraries/database/prisma/integrations/integration.service';
-import { CheckPolicies } from '@gitroom/backend/services/auth/permissions/permissions.ability';
-import {
-  AuthorizationActions,
-  Sections,
-} from '@gitroom/backend/services/auth/permissions/permission.exception.class';
 import {
   PlatformExceptionFilter,
   PlatformNotFoundFilter,
@@ -31,10 +26,8 @@ import { IntegrationTimeDto } from '@gitroom/nestjs-libraries/dtos/integrations/
 import { PlugDto } from '@gitroom/nestjs-libraries/dtos/plugs/plug.dto';
 import {
   AuthorizeChannelDto,
-  CheckTelegramDto,
   ChooseOptionDto,
   ConnectFieldsDto,
-  StartTelegramDto,
 } from '@gitroom/nestjs-libraries/dtos/platform/platform.connections.dto';
 import {
   ActivateDto,
@@ -82,9 +75,9 @@ export class PlatformChannelsController {
     return { id: group.id, name: group.name };
   }
 
+  // The plan of the organization is checked by the service in both
   @Post('/integrations/authorize')
   @HttpCode(200)
-  @CheckPolicies([AuthorizationActions.Create, Sections.CHANNEL])
   authorize(
     @GetOrgFromRequest() org: Organization,
     @Body() body: AuthorizeChannelDto
@@ -94,31 +87,11 @@ export class PlatformChannelsController {
 
   @Post('/integrations/connect-fields')
   @HttpCode(200)
-  @CheckPolicies([AuthorizationActions.Create, Sections.CHANNEL])
   connectFields(
     @GetOrgFromRequest() org: Organization,
     @Body() body: ConnectFieldsDto
   ) {
     return this._connections.connectWithFields(org, body);
-  }
-
-  @Post('/integrations/telegram/start')
-  @HttpCode(200)
-  @CheckPolicies([AuthorizationActions.Create, Sections.CHANNEL])
-  startTelegram(
-    @GetOrgFromRequest() org: Organization,
-    @Body() body: StartTelegramDto
-  ) {
-    return this._connections.startTelegram(org, body);
-  }
-
-  @Post('/integrations/telegram/check')
-  @HttpCode(200)
-  checkTelegram(
-    @GetOrgFromRequest() org: Organization,
-    @Body() body: CheckTelegramDto
-  ) {
-    return this._connections.checkTelegram(org, body.token);
   }
 
   @Get('/integrations/:id')

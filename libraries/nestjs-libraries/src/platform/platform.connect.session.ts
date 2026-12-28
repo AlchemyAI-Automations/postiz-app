@@ -2,15 +2,29 @@ import { HttpException, Injectable } from '@nestjs/common';
 import { ioRedis } from '@gitroom/nestjs-libraries/redis/redis.service';
 
 export const CONNECT_TTL_SECONDS = 3600;
+// The way back outlives the permission to connect: somebody who takes two
+// hours on the platform still returns to Creatia, with `link_expired`
+const RETURN_TTL_SECONDS = 24 * 3600;
 
-// What Creatia asked for when it sent someone to a platform, kept under the
-// state that the platform gives back
-export type ConnectSession = {
+// Everything about one attempt to connect, in one record. The callback takes
+// it out of Redis before doing anything else, so it works once.
+export type Authorization = {
+  orgId: string;
+  // the network whose callback has to answer
+  provider: string;
+  codeVerifier: string;
+  // the account to connect again (its id on the network)
+  refresh?: string;
+};
+
+// Where the browser goes when it is over, whatever happened
+export type ReturnAddress = {
   integration: string;
   redirectUrl: string;
   state: string;
-  // the address the browser was already sent to: loading the callback twice
-  // must not turn a connected channel into an error
+  // the callback is being processed
+  isClaimed?: boolean;
+  // already decided: loading the callback again gives the same
   resultUrl?: string;
 };
 
@@ -59,27 +73,55 @@ export class PlatformConnectSession {
     );
   }
 
-  async start(state: string, session: ConnectSession) {
-    await ioRedis.set(
-      `platformConnect:${state}`,
-      JSON.stringify(session),
+  // False when that state already exists: it is never written over
+  async start(
+    state: string,
+    authorization: Authorization,
+    returnAddress: ReturnAddress
+  ) {
+    const isNew = await ioRedis.set(
+      `platformAuthorization:${state}`,
+      JSON.stringify(authorization),
       'EX',
-      CONNECT_TTL_SECONDS
+      CONNECT_TTL_SECONDS,
+      'NX'
+    );
+    if (!isNew) {
+      return false;
+    }
+
+    await this.saveReturnAddress(state, returnAddress);
+    return true;
+  }
+
+  // Reading it removes it: of two callbacks with one state, one gets it
+  async claim(state: string): Promise<Authorization | null> {
+    return JSON.parse(
+      (await ioRedis.getdel(`platformAuthorization:${state}`)) || 'null'
     );
   }
 
-  async get(state: unknown): Promise<ConnectSession | null> {
+  async getReturnAddress(state: unknown): Promise<ReturnAddress | null> {
     return typeof state === 'string' && state
-      ? JSON.parse((await ioRedis.get(`platformConnect:${state}`)) || 'null')
+      ? JSON.parse((await ioRedis.get(`platformReturn:${state}`)) || 'null')
       : null;
   }
 
-  resultUrl(session: ConnectSession, result: Record<string, string>) {
-    const url = new URL(session.redirectUrl);
+  async saveReturnAddress(state: string, returnAddress: ReturnAddress) {
+    await ioRedis.set(
+      `platformReturn:${state}`,
+      JSON.stringify(returnAddress),
+      'EX',
+      RETURN_TTL_SECONDS
+    );
+  }
+
+  resultUrl(returnAddress: ReturnAddress, result: Record<string, string>) {
+    const url = new URL(returnAddress.redirectUrl);
     for (const [key, value] of Object.entries({
       ...result,
-      integration: session.integration,
-      state: session.state,
+      integration: returnAddress.integration,
+      state: returnAddress.state,
     })) {
       url.searchParams.set(key, value);
     }

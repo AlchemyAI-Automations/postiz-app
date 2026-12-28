@@ -29,6 +29,7 @@ import { OrganizationService } from '@gitroom/nestjs-libraries/database/prisma/o
 import { getSsrfSafeDispatcher } from '@gitroom/nestjs-libraries/dtos/webhooks/ssrf.safe.dispatcher';
 import { ThrottlerRealIpGuard } from '@gitroom/nestjs-libraries/throttler/throttler.provider';
 import { PermissionsService } from '@gitroom/backend/services/auth/permissions/permissions.service';
+import { redactForClient } from '@gitroom/nestjs-libraries/platform/platform.post.error';
 import { PlatformConnectInterceptor } from '@gitroom/backend/public-api/platform/platform.connect.interceptor';
 
 @ApiTags('Integrations')
@@ -187,7 +188,11 @@ export class NoAuthIntegrationsController {
           });
         }
 
-        console.log(`Authentication failed for ${integration}:`, err);
+        // AlchemyAI: never the whole error, it carries the request
+        console.log(
+          `Authentication failed for ${integration}:`,
+          redactForClient(String((err as Error)?.message || err))
+        );
         return res({
           error: 'Authentication failed',
           accessToken: '',
@@ -246,7 +251,10 @@ export class NoAuthIntegrationsController {
           pages = await integrationProvider[fetchMethod](accessToken);
         }
       } catch (err) {
-        console.log('Failed to fetch pages:', err);
+        console.log(
+          'Failed to fetch pages:',
+          redactForClient(String((err as Error)?.message || err)) // AlchemyAI
+        );
         throw new NotEnoughScopes(
           err instanceof NotEnoughScopes
             ? err.message
@@ -317,6 +325,16 @@ export class NoAuthIntegrationsController {
             : undefined)
       );
 
+    // AlchemyAI: this state can choose the page of this channel, and no other
+    if (createUpdate.inBetweenSteps) {
+      await ioRedis.set(
+        `pendingChannel:${body.state}`,
+        createUpdate.id,
+        'EX',
+        3600
+      );
+    }
+
     this._refreshIntegrationService
       .startRefreshWorkflow(org.id, createUpdate.id, integrationProvider)
       .catch((err) => {
@@ -384,6 +402,11 @@ export class NoAuthIntegrationsController {
     const organization = await ioRedis.get(`organization:${body.state}`);
     if (!organization) {
       throw new Error('Organization not found');
+    }
+
+    // AlchemyAI
+    if ((await ioRedis.get(`pendingChannel:${body.state}`)) !== id) {
+      throw new HttpException('Integration not found', 404);
     }
 
     const org = await this._organizationService.getOrgById(organization);

@@ -31,20 +31,7 @@ export class AuthorizeChannelDto {
   refresh?: string;
 }
 
-class ChannelTimezoneDto {
-  // minutes from UTC, for the default posting times of a new channel
-  @IsOptional()
-  @IsInt()
-  @Min(-840)
-  @Max(840)
-  timezone?: number;
-
-  @IsOptional()
-  @IsString()
-  refresh?: string;
-}
-
-export class ConnectFieldsDto extends ChannelTimezoneDto {
+export class ConnectFieldsDto {
   @IsDefined()
   @IsString()
   integration: string;
@@ -52,14 +39,18 @@ export class ConnectFieldsDto extends ChannelTimezoneDto {
   @IsDefined()
   @IsObject()
   fields: Record<string, string>;
-}
 
-export class StartTelegramDto extends ChannelTimezoneDto {}
+  // minutes from UTC, for the default posting times of a new channel
+  @IsOptional()
+  @IsInt()
+  @Min(-840)
+  @Max(840)
+  timezone?: number;
 
-export class CheckTelegramDto {
-  @IsDefined()
+  // the id of the channel to connect again
+  @IsOptional()
   @IsString()
-  token: string;
+  refresh?: string;
 }
 
 export class ChooseOptionDto {

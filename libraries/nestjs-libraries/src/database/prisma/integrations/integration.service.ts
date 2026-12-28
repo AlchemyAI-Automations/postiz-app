@@ -34,7 +34,11 @@ import {
   EncryptionService,
   integrationEncryptedFields,
 } from '@gitroom/nestjs-libraries/services/encryption.service';
-import { PlatformEventsService } from '@gitroom/nestjs-libraries/platform/platform.events.service';
+import {
+  isPendingChannel,
+  pendingInternalId,
+  platformConnection,
+} from '@gitroom/nestjs-libraries/platform/platform.connecting';
 
 dayjs.extend(utc);
 
@@ -49,8 +53,7 @@ export class IntegrationService {
     @Inject(forwardRef(() => RefreshIntegrationService))
     private _refreshIntegrationService: RefreshIntegrationService,
     private _temporalService: TemporalService,
-    private _encryptionService: EncryptionService,
-    private _platformEvents: PlatformEventsService
+    private _encryptionService: EncryptionService
   ) {}
 
   async changeActiveCron(orgId: string) {
@@ -133,26 +136,53 @@ export class IntegrationService {
           })
       : undefined;
 
-    return this._integrationRepository.createOrUpdateIntegration(
-      additionalSettings,
-      oneTimeToken,
-      org,
-      name,
-      uploadedPicture,
-      type,
-      internalId,
-      provider,
-      token,
-      refreshToken,
-      expiresIn,
-      username,
-      isBetweenSteps,
-      refresh,
-      timezone,
-      customInstanceDetails,
-      rootInternalId,
-      expectedRootInternalId
-    );
+    // AlchemyAI: a connection of Creatia that still has to choose its page is
+    // a channel of its own, with the login as its root
+    const attempt = platformConnection()?.attempt;
+    if (attempt && isBetweenSteps) {
+      rootInternalId = rootInternalId || internalId;
+      internalId = pendingInternalId(attempt);
+    }
+
+    const save = async (repository: IntegrationRepository) => {
+      // AlchemyAI: two networks can give the same id, and saving it would turn
+      // a working channel into one of the other network
+      const existing =
+        attempt &&
+        (await repository.getIntegrationByInternalId(org, internalId));
+      if (existing && existing.providerIdentifier !== provider) {
+        throw new NotEnoughScopes(
+          'This account is already connected as another channel'
+        );
+      }
+
+      return repository.createOrUpdateIntegration(
+        additionalSettings,
+        oneTimeToken,
+        org,
+        name,
+        uploadedPicture,
+        type,
+        internalId,
+        provider,
+        token,
+        refreshToken,
+        expiresIn,
+        username,
+        isBetweenSteps,
+        refresh,
+        timezone,
+        customInstanceDetails,
+        rootInternalId,
+        expectedRootInternalId
+      );
+    };
+
+    // AlchemyAI: a renewal of the tokens (it has an expected root) never
+    // connects a channel, anything else has to find the organization open
+    return expectedRootInternalId === undefined
+      ? this._integrationRepository.connecting(org, save)
+      : save(this._integrationRepository);
   }
 
   updateIntegrationGroup(org: string, id: string, group: string) {
@@ -184,6 +214,7 @@ export class IntegrationService {
     return (
       !!provider?.pageRequiredToPost &&
       (integration.inBetweenSteps ||
+        isPendingChannel(integration.internalId) || // AlchemyAI
         (!!integration.rootInternalId &&
           integration.internalId === integration.rootInternalId &&
           !provider.isPageId?.(integration.internalId)))
@@ -350,8 +381,6 @@ export class IntegrationService {
     integration: Integration,
     err = ''
   ) {
-    // AlchemyAI: every way a channel loses its connection ends here
-    await this._platformEvents.channelNeedsReconnection(orgId, integration, err);
     await this._notificationService.inAppNotification(
       orgId,
       `Could not refresh your ${integration.providerIdentifier} channel`,
@@ -495,7 +524,10 @@ export class IntegrationService {
       org,
       String(getIntegrationInformation.id)
     );
-    const saved = await this._integrationRepository.updateIntegration(
+    // AlchemyAI: only while the organization is open
+    const saved = await this._integrationRepository.connecting(
+      org,
+      (repository) => repository.updateIntegration(
       id,
       {
         picture: getIntegrationInformation.picture,
@@ -507,7 +539,7 @@ export class IntegrationService {
         profile: getIntegrationInformation.username,
       },
       getIntegration
-    );
+    ));
 
     if (!saved) {
       throw new HttpException('Invalid request', HttpStatus.BAD_REQUEST);
@@ -776,7 +808,8 @@ export class IntegrationService {
       data.integration
     );
 
-    if (!getIntegration || !originalIntegration) {
+    // AlchemyAI: nor through a channel that was deleted
+    if (!getIntegration || getIntegration.deletedAt || !originalIntegration) {
       return;
     }
 

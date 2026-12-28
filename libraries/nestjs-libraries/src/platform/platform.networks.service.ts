@@ -28,9 +28,6 @@ const networkCredentials: Record<string, string[][]> = {
   ],
   pinterest: [['PINTEREST_CLIENT_ID', 'PINTEREST_CLIENT_SECRET']],
   dribbble: [['DRIBBBLE_CLIENT_ID', 'DRIBBBLE_CLIENT_SECRET']],
-  discord: [
-    ['DISCORD_CLIENT_ID', 'DISCORD_CLIENT_SECRET', 'DISCORD_BOT_TOKEN_ID'],
-  ],
   slack: [['SLACK_ID', 'SLACK_SECRET']],
   kick: [['KICK_CLIENT_ID', 'KICK_SECRET']],
   twitch: [['TWITCH_CLIENT_ID', 'TWITCH_CLIENT_SECRET']],
@@ -42,20 +39,46 @@ const networkCredentials: Record<string, string[][]> = {
   wrapcast: [
     ['NEYNAR_CLIENT_ID', 'NEYNAR_SECRET_KEY', 'NEYNAR_APP_FID', 'NEYNAR_APP_MNEMONIC'],
   ],
-  telegram: [['TELEGRAM_TOKEN', 'TELEGRAM_BOT_NAME']],
 };
+
+// Networks whose provider does not keep one client away from another. They
+// are never offered to a client, not even when the instance has them on for
+// our own use. See "Networks that are not offered" in PLATFORM_API.md
+const unsafeNetworks = [
+  {
+    identifier: 'discord',
+    name: 'Discord',
+    type: 'oauth' as const,
+    reason:
+      'One bot serves every client, and the channel of a post is not checked against the connected server',
+  },
+  {
+    identifier: 'telegram',
+    name: 'Telegram',
+    type: 'unsupported' as const,
+    reason:
+      'One bot serves every client, and nothing proves that who connects a chat administers it',
+  },
+  {
+    identifier: 'lemmy',
+    name: 'Lemmy',
+    type: 'fields' as const,
+    reason:
+      'An account is identified without its server, so two different ones can look the same',
+  },
+];
+
+export const isUnsafeNetwork = (identifier: string) =>
+  unsafeNetworks.some((network) => network.identifier === identifier);
 
 // oauth        the person signs in on the platform
 // fields       the person types what `fields` asks for
-// code         the person sends a code from the chat that is connected
 // unsupported  needs the browser extension, a wallet or an instance address
-export type NetworkType = 'oauth' | 'fields' | 'code' | 'unsupported';
+export type NetworkType = 'oauth' | 'fields' | 'unsupported';
 
 const networkType = (provider: SocialProvider): NetworkType =>
   provider.customFields
     ? 'fields'
-    : provider.identifier === 'telegram'
-    ? 'code'
     : provider.isWeb3 || provider.isChromeExtension || provider.externalUrl
     ? 'unsupported'
     : 'oauth';
@@ -71,6 +94,7 @@ export class PlatformNetworksService {
       identifier: provider.identifier,
       name: provider.name.replace(/\n/g, ' '),
       type,
+      available: type !== 'unsupported',
       configured:
         type === 'fields' ||
         !!networkCredentials[provider.identifier]?.some((names) =>
@@ -86,12 +110,22 @@ export class PlatformNetworksService {
 
   private available() {
     return socialIntegrationList.filter(
-      (provider) => !this._integrationManager.isHiddenProvider(provider.identifier)
+      ({ identifier }) =>
+        !isUnsafeNetwork(identifier) &&
+        !this._integrationManager.isHiddenProvider(identifier)
     );
   }
 
-  list() {
-    return Promise.all(this.available().map((p) => this.describe(p)));
+  async list() {
+    return [
+      ...(await Promise.all(this.available().map((p) => this.describe(p)))),
+      ...unsafeNetworks.map((network) => ({
+        ...network,
+        available: false,
+        configured: false,
+        needsSelection: false,
+      })),
+    ];
   }
 
   async get(identifier: string) {

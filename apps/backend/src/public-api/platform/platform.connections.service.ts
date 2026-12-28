@@ -1,13 +1,21 @@
 import { HttpException, Injectable } from '@nestjs/common';
 import { Organization } from '@prisma/client';
-import { ioRedis } from '@gitroom/nestjs-libraries/redis/redis.service';
 import { IntegrationManager } from '@gitroom/nestjs-libraries/integrations/integration.manager';
 import { IntegrationService } from '@gitroom/nestjs-libraries/database/prisma/integrations/integration.service';
-import { SocialProvider } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
-import { TelegramProvider } from '@gitroom/nestjs-libraries/integrations/social/telegram.provider';
+import {
+  GenerateAuthUrlResponse,
+  SocialProvider,
+} from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
 import { makeSecureId } from '@gitroom/nestjs-libraries/services/make.secure.id';
 import { IntegrationsController } from '@gitroom/backend/api/routes/integrations.controller';
 import { NoAuthIntegrationsController } from '@gitroom/backend/api/routes/no.auth.integrations.controller';
+import { PermissionsService } from '@gitroom/backend/services/auth/permissions/permissions.service';
+import {
+  AuthorizationActions,
+  Sections,
+  SubscriptionException,
+} from '@gitroom/backend/services/auth/permissions/permission.exception.class';
+import { withCallbackState } from '@gitroom/backend/public-api/platform/platform.connect.interceptor';
 import { PlatformOrganizationsService } from '@gitroom/nestjs-libraries/platform/platform.organizations.service';
 import {
   NetworkType,
@@ -25,18 +33,12 @@ import {
 import {
   AuthorizeChannelDto,
   ConnectFieldsDto,
-  StartTelegramDto,
 } from '@gitroom/nestjs-libraries/dtos/platform/platform.connections.dto';
 
-const TELEGRAM_TTL_SECONDS = 900;
-
-type TelegramSession = {
-  orgId: string;
-  word: string;
-  offset?: number;
-  timezone?: number;
-  refresh?: string;
-};
+// A state is what proves that a callback is of this connection. The ones that
+// the providers make have six characters.
+const STATE_LENGTH = 43;
+const MIN_FOREIGN_STATE_LENGTH = 20;
 
 // Connecting a channel without the panel. The connection itself is the one of
 // the panel: OAuth ends in the same callback, and what connects without a
@@ -50,6 +52,7 @@ export class PlatformConnectionsService {
     private _channels: PlatformChannelsService,
     private _integrationManager: IntegrationManager,
     private _integrationService: IntegrationService,
+    private _permissionsService: PermissionsService,
     private _panel: IntegrationsController,
     private _callback: NoAuthIntegrationsController
   ) {}
@@ -102,6 +105,24 @@ export class PlatformConnectionsService {
     return this._channels.needsSelection(channel) ? undefined : channel;
   }
 
+  // The limit of channels of the plan. The policy guard of the panel leaves out
+  // every path with "/auth" in it, and it cannot tell a reconnection
+  private async assertPlanAllows(org: Organization, refresh?: string) {
+    const ability = await this._permissionsService.check(
+      org.id,
+      org.createdAt,
+      'USER',
+      [[AuthorizationActions.Create, Sections.CHANNEL]],
+      refresh
+    );
+    if (!ability.can(AuthorizationActions.Create, Sections.CHANNEL)) {
+      throw new SubscriptionException({
+        section: Sections.CHANNEL,
+        action: AuthorizationActions.Create,
+      });
+    }
+  }
+
   async authorize(org: Organization, body: AuthorizeChannelDto) {
     await this._organizations.assertCanConnect(org.id);
     this._session.assertRedirectAllowed(body.redirectUrl);
@@ -111,6 +132,7 @@ export class PlatformConnectionsService {
       body.integration,
       body.refresh
     );
+    await this.assertPlanAllows(org, channel?.internalId);
 
     // a network being replaced by another one (MIGRATE_PROVIDERS) reconnects
     // through the new one, like in the panel
@@ -119,67 +141,53 @@ export class PlatformConnectionsService {
         this._integrationManager.getMigrationTarget(body.integration)) ||
         body.integration
     );
-    const { url, state, codeVerifier } = await this._channels.onPlatform(() =>
-      provider.generateAuthUrl()
+    const { url, state, codeVerifier } = await this._channels.onPlatform(
+      async () => this.withStrongState(await provider.generateAuthUrl())
     );
 
-    // the keys that the callback of the panel reads
-    await this.saveCallbackState(state, org.id, {
-      login: codeVerifier,
-      refresh: channel?.internalId,
-    });
-    await this._session.start(state, {
-      integration: body.integration,
-      redirectUrl: body.redirectUrl,
-      state: body.state,
-    });
+    const isStarted = await this._session.start(
+      state,
+      {
+        orgId: org.id,
+        provider: provider.identifier,
+        codeVerifier,
+        refresh: channel?.internalId,
+      },
+      {
+        integration: body.integration,
+        redirectUrl: body.redirectUrl,
+        state: body.state,
+      }
+    );
+    if (!isStarted) {
+      throw new HttpException(
+        { msg: 'The connection could not be started, try again' },
+        503
+      );
+    }
 
     return { url, expiresIn: CONNECT_TTL_SECONDS };
   }
 
-  private async saveCallbackState(
-    state: string,
-    orgId: string,
-    { login, refresh }: { login?: string; refresh?: string }
-  ) {
-    for (const [key, value] of Object.entries({
-      organization: orgId,
-      login,
-      refresh,
-    })) {
-      if (value) {
-        await ioRedis.set(`${key}:${state}`, value, 'EX', CONNECT_TTL_SECONDS);
-      }
+  // X makes its own state (the token of OAuth 1) and does not take another one
+  private withStrongState(auth: GenerateAuthUrlResponse) {
+    const parameter = `state=${encodeURIComponent(auth.state)}`;
+    if (new URL(auth.url).searchParams.get('state') === auth.state) {
+      const state = makeSecureId(STATE_LENGTH);
+      return {
+        ...auth,
+        state,
+        url: auth.url.replace(parameter, `state=${state}`),
+      };
     }
+
+    if (auth.state.length < MIN_FOREIGN_STATE_LENGTH) {
+      throw new Error('This network does not give a safe state');
+    }
+    return auth;
   }
 
-  // The networks that connect without a redirect: what the browser would post
-  // from the callback page, posted from here
-  private async connectWithCode(
-    org: Organization,
-    integration: string,
-    code: string,
-    options: { timezone?: number; refresh?: string }
-  ) {
-    const channel = await this.reconnected(
-      org.id,
-      integration,
-      options.refresh
-    );
-    const state = makeSecureId(32);
-    await this.saveCallbackState(state, org.id, {
-      login: makeSecureId(10),
-      refresh: channel?.internalId,
-    });
-
-    const { id } = await this._callback.connectSocialMedia(integration, {
-      state,
-      code,
-      timezone: String(options.timezone || ''),
-    });
-    return this._channels.get(org.id, id);
-  }
-
+  // What the browser would post from the callback page, posted from here
   async connectWithFields(org: Organization, body: ConnectFieldsDto) {
     await this._organizations.assertCanConnect(org.id);
     const { fields = [] } = await this.network(body.integration, 'fields');
@@ -190,87 +198,37 @@ export class PlatformConnectionsService {
       if (typeof value !== 'string' || !matchesDeclared(validation, value)) {
         throw new HttpException({ msg: `${label} is invalid`, field: key }, 400);
       }
+      // the credentials of the other fields go to this address
+      if (/^\s*http:/i.test(value)) {
+        throw new HttpException(
+          { msg: `${label} has to use https`, field: key, code: 'https_required' },
+          400
+        );
+      }
       values[key] = value;
     }
 
-    return this.connectWithCode(
-      org,
+    const channel = await this.reconnected(
+      org.id,
       body.integration,
-      Buffer.from(JSON.stringify(values)).toString('base64'),
-      body
+      body.refresh
     );
-  }
+    await this.assertPlanAllows(org, channel?.internalId);
 
-  // Telegram has no sign in: a word that only this organization knows is sent
-  // from the chat, which proves that whoever connects it can write there
-  async startTelegram(org: Organization, body: StartTelegramDto) {
-    await this._organizations.assertCanConnect(org.id);
-    await this.network('telegram', 'code');
-    await this.reconnected(org.id, 'telegram', body.refresh);
-
-    const token = makeSecureId(32);
-    const word = makeSecureId(10);
-    await this.saveTelegram(token, {
-      orgId: org.id,
-      word,
-      timezone: body.timezone,
-      refresh: body.refresh,
-    });
-
-    return {
-      token,
-      botName: process.env.TELEGRAM_BOT_NAME,
-      command: `/connect ${word}`,
-      expiresIn: TELEGRAM_TTL_SECONDS,
-    };
-  }
-
-  private saveTelegram(token: string, session: TelegramSession) {
-    return ioRedis.set(
-      `platformTelegram:${token}`,
-      JSON.stringify(session),
-      'EX',
-      TELEGRAM_TTL_SECONDS
+    const { id } = await withCallbackState(
+      {
+        orgId: org.id,
+        codeVerifier: makeSecureId(10),
+        refresh: channel?.internalId,
+      },
+      (state) =>
+        this._callback.connectSocialMedia(body.integration, {
+          state,
+          code: Buffer.from(JSON.stringify(values)).toString('base64'),
+          timezone: String(body.timezone || ''),
+        })
     );
-  }
-
-  async checkTelegram(org: Organization, token: string) {
-    await this._organizations.assertCanConnect(org.id);
-    const session: TelegramSession | null = JSON.parse(
-      (await ioRedis.get(`platformTelegram:${token}`)) || 'null'
-    );
-    if (!session || session.orgId !== org.id) {
-      throw new HttpException(
-        { msg: 'This connection expired, start again', code: 'link_expired' },
-        404
-      );
-    }
-
-    const telegram = this._integrationManager.getSocialIntegration(
-      'telegram'
-    ) as unknown as TelegramProvider;
-    const { chatId, lastChatId }: { chatId?: number; lastChatId?: number } =
-      await this._channels.onPlatform(() =>
-        telegram.getBotId({ word: session.word, id: session.offset })
-      );
-
-    if (!chatId) {
-      if (lastChatId) {
-        await this.saveTelegram(token, { ...session, offset: lastChatId });
-      }
-      return { status: 'waiting' };
-    }
-
-    await ioRedis.del(`platformTelegram:${token}`);
-    return {
-      status: 'connected',
-      integration: await this.connectWithCode(
-        org,
-        'telegram',
-        String(chatId),
-        session
-      ),
-    };
+    return this._channels.get(org.id, id);
   }
 
   private async loadOptions(org: Organization, id: string) {
@@ -358,10 +316,23 @@ export class PlatformConnectionsService {
     }
 
     await this._channels.onPlatform(() =>
-      this._integrationService.saveProviderPage(org.id, id, {
-        ...option,
-        page: option.page ?? option.id,
-      })
+      this._integrationService
+        .saveProviderPage(org.id, id, {
+          ...option,
+          page: option.page ?? option.id,
+        })
+        .catch((err) => {
+          // the unique id of the account in the organization
+          throw err?.code === 'P2002'
+            ? new HttpException(
+                {
+                  msg: 'This account is already connected as another channel',
+                  code: 'already_connected',
+                },
+                409
+              )
+            : err;
+        })
     );
     await this._session.clearOptions(id);
 
