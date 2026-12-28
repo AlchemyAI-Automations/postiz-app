@@ -8,37 +8,33 @@ Al sincronizar con upstream hay que conservarlas todas.
 
 | Archivo | Cambio | Motivo |
 |---|---|---|
-| `libraries/nestjs-libraries/src/integrations/integration.manager.ts` | Redes que no se usan, comentadas. Las nuevas de upstream también entran comentadas. Al final de la lista, `...extraNetworks()`. | Cada provider arranca un worker de Temporal. |
-| `libraries/nestjs-libraries/src/integrations/extra.networks.ts` (nuevo) | Prende redes con `EXTRA_NETWORKS`, sin otro build. Una red nueva de upstream que sirva también va aquí. Discord, Telegram y Lemmy no: su provider mezcla clientes. | API de plataforma. |
-| `libraries/nestjs-libraries/src/integrations/social.abstract.ts` | Logs `[AlchemyAI]` del error crudo de cada red, pasados por `redactSecrets`, que se exporta. `fetch` pasa por `platformRequest`. | Diagnóstico. Meta manda `access_token` en la URL. Solo mientras algo se hace para un cliente de Creatia: revisa la pausa antes de cada petición que publica, y una contraseña no sigue redirecciones. |
-| `libraries/nestjs-libraries/src/integrations/social/wordpress.provider.ts` | Al conectar un cliente de Creatia, no sigue redirecciones. | La contraseña viaja en esa petición. |
+| `libraries/nestjs-libraries/src/integrations/integration.manager.ts` | Redes que no se usan, comentadas. Las nuevas de upstream también entran comentadas. | Cada provider arranca un worker de Temporal. |
+| `libraries/nestjs-libraries/src/integrations/social.abstract.ts` | Logs `[AlchemyAI]` del error crudo de cada red. `redactSecrets`, que se exporta, quita credenciales de esos logs y de lo que `truncateForTemporal` guarda en una falla. | Diagnóstico. Meta manda `access_token` en la URL y repite el token dentro de su error, y de ahí pasaba al historial de Temporal, a `Post.error` y a `GET /debug/posts`. |
+| `libraries/nestjs-libraries/src/integrations/social/facebook.provider.ts`, `instagram.provider.ts` | `pages` falla si la red contesta con un error. | Un inicio de sesión vencido salía como una persona sin páginas. |
 | `libraries/nestjs-libraries/src/integrations/social/listmonk.provider.ts` | Sin los `console.log` de la conexión. | Escribían la contraseña del cliente en el log. |
 | `libraries/nestjs-libraries/src/integrations/social/linkedin*.provider.ts` | Sin scopes de organización y con `prompt=consent`. | OAuth de perfil personal. |
-| `libraries/nestjs-libraries/src/integrations/social/x.provider.ts` | `encodeImageForX`: el formato de la imagen coincide con `media_type`. `beforeProviderRequest` antes de cada repost o comentario automático. | Upstream convierte todo a GIF y declara jpeg, y X lo rechaza. X usa su propio cliente HTTP: entre leer los «me gusta» y publicar, un cliente de Creatia pudo quedar en pausa. |
+| `libraries/nestjs-libraries/src/integrations/social/x.provider.ts` | `encodeImageForX`: el formato de la imagen coincide con `media_type`. | Upstream convierte todo a GIF y declara jpeg, y X lo rechaza. |
 | `apps/frontend/src/app/colors.scss`, `new-layout/logo.tsx`, `public/alchemyai-icon.svg`, `launches.component.tsx` | Paleta oscura e ícono de AlchemyAI, sin versión en el pie. | Marca. |
 | `package.json` → `pnpm.overrides` (entradas a partir de `follow-redirects@1`) y versión de `@sentry/*` | Parches de seguridad sin cambiar de versión mayor. | Ver la sección de seguridad. |
 | `.github/workflows/alchemyai-*.yml` | Build de la imagen, pruebas del fork y vigilancia semanal de upstream. | Solo existen en este fork. |
 | `apps/backend/src/public-api/routes/v1/public.media.reference.controller.ts` (nuevo) y su registro en `public.api.module.ts` | Ruta `POST /public/v1/upload-by-reference`. | Medios por referencia, ver abajo. |
 | `libraries/nestjs-libraries/src/dtos/media/upload.reference.dto.ts` (nuevo) | DTO de la ruta. | Medios por referencia. |
-| `libraries/nestjs-libraries/src/database/prisma/schema.prisma` | Columna `Media.isReference Boolean @default(false)`. Tablas `PlatformOrganization`, `PlatformPause`, `PlatformPublication`, `PlatformUnconfirmedChannel` y `PlatformEvent`, con sus relaciones en `Organization`, `Integration` y `Post`. | Medios por referencia. API de plataforma. Ninguna tabla de upstream cambia por ella: ni columnas ni índices. |
+| `libraries/nestjs-libraries/src/database/prisma/schema.prisma` | Columna `Media.isReference Boolean @default(false)`. Tablas `PlatformOrganization` y `PlatformUnconfirmedChannel`, con su relación en `Organization` e `Integration`. Índice `Post.updatedAt`. | Medios por referencia. API de plataforma. |
 | `libraries/nestjs-libraries/src/database/prisma/media/media.service.ts` | `saveReference`, `removeMediaFile` y los cortes por `isReference` en `submitProcessing` y `checkProcessing`. `countMediaOfOtherOrganizations`, y `getMediaById` con organización. | Que ningún flujo borre, reemplace ni normalice el original. Un post no usa medios de otra organización. |
 | `libraries/nestjs-libraries/src/database/prisma/media/media.repository.ts` | `saveReference`, `countMediaOfOtherOrganizations`, y `getMediaById` con organización. `deleteMedia` sigue siendo borrado lógico. | Lo mismo. |
 | `libraries/helpers/src/utils/valid.url.path.ts` | `mediaReferenceOrigins`, `isMediaReferenceUrl`, y `isAllowedUploadPath` acepta esas URLs. | Que `MediaDto` y los posts acepten la URL del original. |
-| `apps/backend/src/public-api/routes/v1/public.integrations.controller.ts` | `createPost` prepara el cuerpo con `preparePublicPost`, que revisa `RESTRICT_UPLOAD_DOMAINS` con `isAllowedUploadPath`. `GET /integrations` agrega `connectionState`. `PlatformNotFoundFilter` en la clase. | La misma regla que `MediaDto`, con referencias. `POST /posts/validate` corre el mismo código. Un id de otra organización responde 404 y no 500. |
+| `apps/backend/src/public-api/routes/v1/public.integrations.controller.ts` | `createPost` prepara el cuerpo con `preparePublicPost`, que revisa `type`, `inter` y `RESTRICT_UPLOAD_DOMAINS` con `isAllowedUploadPath`. `GET /integrations` agrega `refreshNeeded`, `inBetweenSteps` y `tokenExpiration`. `PlatformNotFoundFilter` en la clase. | Un `type` mal escrito quedaba programado, y un intervalo negativo publicaba sin parar. `POST /posts/validate` corre el mismo código. Un id de otra organización responde 404 y no 500. |
 | `alchemyai/jest.config.js`, `alchemyai/tests/` | Pruebas del fork. | Upstream quitó las suyas y su `jest.config.ts` raíz depende de `@nx/jest`, que ya no se instala. |
 | `.offload/fork`, `alchemyai/verify/`, `alchemyai/jest.e2e.config.js`, `alchemyai/tests/e2e/` (nuevos) | Verificación completa fuera de la Mac: `offload fork`. | Ver «Verificar». |
 | `apps/backend/src/public-api/platform/`, `apps/backend/src/public-api/routes/v1/platform.*.controller.ts`, `libraries/nestjs-libraries/src/platform/`, `libraries/nestjs-libraries/src/dtos/platform/` (nuevos) | API de plataforma. | Creatia maneja Postiz sin el panel. Ver [alchemyai/PLATFORM_API.md](alchemyai/PLATFORM_API.md). |
-| `apps/orchestrator/src/workflows/platform.post.workflow.v1.ts`, `activities/platform.post.activity.ts`, `platform.cycle.ts` (nuevos) y su registro en `app.module.ts` y `workflows/index.ts` | Publican los posts de los clientes de Creatia. | Ver «API de plataforma». Los de nuestras organizaciones siguen en los workflows de upstream. |
-| `apps/backend/src/public-api/public.api.module.ts` | Registra los controladores y servicios de la plataforma, `IntegrationsController` y `NoAuthIntegrationsController` como providers, y `PlatformConnectMiddleware` en las dos rutas de conexión de upstream. | Usar la lógica que upstream deja en esos controladores, sin copiarla. |
+| `apps/backend/src/public-api/public.api.module.ts` | Registra los controladores y servicios de la plataforma, y `IntegrationsController` y `NoAuthIntegrationsController` como providers. | Usar la lógica que upstream deja en esos controladores, sin copiarla. |
 | `apps/backend/src/api/routes/no.auth.integrations.controller.ts` | `@UseInterceptors(PlatformConnectInterceptor)` y `markWrongAccount` en `connectSocialMedia`. El error de conexión se escribe en el log pasado por `redactForClient`. | El navegador regresa a Creatia con el resultado y con el motivo. El error completo trae las credenciales. |
-| `apps/frontend/src/components/launches/continue.integration.tsx` | Sigue `platformRedirect`, y toma `denied` de X como `state`. | Lo mismo, también si la persona cancela en X. |
-| `apps/orchestrator/src/activities/post.activity.ts` | Medios y webhook de la misma organización; el webhook con `fetchPublicHttps`, 30 segundos, y no si es inconsistente. | Con una organización por cliente, los ids de otra cruzaban datos. Lo demás es el código de upstream, y así tiene que seguir: es lo que publica hoy. |
-| `libraries/nestjs-libraries/src/database/prisma/integrations/integration.service.ts` | Con `platformConnection()`, `createOrUpdateIntegration` guarda por `PlatformConnecting`, y no hay migración de red. `saveProviderPage` también, si el canal es de una conexión de Creatia. | Pausa, baja, confirmación y dos conexiones a la vez. Para las demás conexiones es el código de upstream. |
-| `libraries/nestjs-libraries/src/database/prisma/integrations/integration.repository.ts` | El token nuevo se copia a los otros canales del mismo inicio de sesión solo dentro de la organización, y uno de refresco vacío no reemplaza al que había. Los grupos, solo de la misma organización. | Upstream copia las credenciales a cualquier organización con esa cuenta, y acepta el grupo de cualquiera. |
-| `libraries/nestjs-libraries/src/database/prisma/posts/posts.repository.ts` | `getPostByForWebhookId` y `editTag` filtran por organización. `searchForMissingThreeHoursPosts` deja fuera a los clientes de Creatia. `curatedError` es público. | Upstream manda en el webhook el post de cualquiera, y edita la etiqueta de cualquiera. Los de Creatia tienen su propia recuperación. |
-| `libraries/nestjs-libraries/src/database/prisma/posts/posts.service.ts` | Rechaza canales borrados y medios de otra organización; `updateMedia` recibe la organización. Para un cliente de Creatia, `createPost`, `changeDate` y `changePostStatus` escriben por `PlatformPublicationsService.change`, y `startWorkflow` no hace nada. `getStatistics` recibe `onlyOwn`, y `createPublicComment`, `skipCaptcha`. | Aislamiento. Que el post y su publicación se escriban juntos. Las estadísticas de la API son solo de los enlaces del cliente. |
-| `libraries/nestjs-libraries/src/database/prisma/webhooks/webhooks.repository.ts` | `isInconsistent`, y guardar en una sola escritura solo con canales propios. | Un webhook con canales de otra organización no se llama. |
-| `libraries/nestjs-libraries/src/database/prisma/autopost/autopost.repository.ts`, `autopost.service.ts` | No corre en una organización en pausa o borrada. El feed se lee con `fetchPublicHttps`: https en cada salto, 10 MB y un minuto. | Pausa. Una redirección llegaba a la red interna. |
+| `apps/frontend/src/components/launches/continue.integration.tsx` | Sigue `platformRedirect`. Si la persona cancela en X (`denied`), lo manda como error y sin código. | El navegador regresa a Creatia. En una conexión del panel, nadie intenta entrar con un código vacío. |
+| `apps/orchestrator/src/activities/post.activity.ts` | Pasa la organización al buscar los medios y el post del webhook. | Con una organización por cliente, los ids de otra cruzaban datos. |
+| `libraries/nestjs-libraries/src/database/prisma/integrations/integration.service.ts` | Con `platformConnection()`, `createOrUpdateIntegration` guarda por `PlatformConnecting`. `needsPageSelection` reconoce el canal de Creatia que espera su página. `markWrongAccount` en `migrateIntegration`. | Baja, confirmación y dos conexiones a la vez. Para las demás conexiones es el código de upstream. |
+| `libraries/nestjs-libraries/src/database/prisma/integrations/integration.repository.ts` | El token nuevo se copia a los otros canales del mismo inicio de sesión solo dentro de la organización, y uno de refresco vacío no reemplaza al que había. `getIntegrationById` no da un canal sin confirmar. Al elegir una página que ya era un canal apagado, sigue apagado. Los grupos, solo de la misma organización. | Upstream copia las credenciales a cualquier organización con esa cuenta. Nada usa las credenciales de alguien que nadie confirmó. Un cliente en pausa no vuelve a publicar por conectarse otra vez. |
+| `libraries/nestjs-libraries/src/database/prisma/posts/posts.repository.ts` | `getPostByForWebhookId` y `editTag` filtran por organización. `curatedError` es público. | Upstream manda en el webhook el post de cualquiera, y edita la etiqueta de cualquiera. |
+| `libraries/nestjs-libraries/src/database/prisma/posts/posts.service.ts` | `assertOwnReferences`: los posts, los medios y las portadas de toda la petición son de la organización, antes de escribir el primer canal. Rechaza canales borrados. `updateMedia` recibe la organización. Editar ajustes o adjuntos conserva `intervalInDays`. `getStatistics` recibe `onlyOwn`, y `createPublicComment`, `skipCaptcha`. | Aislamiento. Upstream quitaba la repetición al editar. Las estadísticas de la API son solo de los enlaces del cliente. |
 | `libraries/nestjs-libraries/src/short-linking/short.link.service.ts`, `short-linking.interface.ts`, `providers/dub.ts` | `ownLinksStatistics`: solo los enlaces de la organización (`tenantId` de Dub). | Bastaba con escribir el enlace de otro cliente para ver sus clics. |
 | `libraries/nestjs-libraries/src/database/prisma/database.module.ts` | `...platformProviders`. | API de plataforma. |
 
@@ -67,35 +63,33 @@ En producción no hace falta variable nueva: `CLOUDFLARE_BUCKET_URL` ya es el do
 
 ## API de plataforma (Creatia)
 
-Los clientes no abren Postiz: Creatia lo maneja por API. Cada ruta, sus errores, los eventos y lo que no se expuso están en [alchemyai/PLATFORM_API.md](alchemyai/PLATFORM_API.md).
+Los clientes no abren Postiz: Creatia lo maneja por API. Cada ruta, sus errores, cómo se entera de los cambios, cómo se pausa a un cliente y lo que no se expuso están en [alchemyai/PLATFORM_API.md](alchemyai/PLATFORM_API.md).
+
+**Todas las organizaciones publican con el motor de upstream.** No hay nada propio en los workflows ni en las actividades de publicar, y así tiene que seguir: es lo que publica a diario lo de clientes reales.
 
 Al sincronizar con upstream, además de conservar la tabla:
 
-- **Controlador nuevo o ruta nueva en el panel:** agregarla a la tabla de paridad, aunque sea como «no se expone».
-- **Versión nueva del workflow de posts:** no afecta a los clientes de Creatia, que tienen el suyo. Sí hay que revisar si trae algo que `platformPostWorkflowV1` deba tener, y entonces hacer un `V2`: el `V1` no se toca una vez en `main`.
-- **Cambio en las actividades de publicar** (`post.activity.ts`): `platform.post.activity.ts` usa esas mismas, con las llamadas al provider envueltas. Lee `getPostsList`, `postSocialPending`, `postComment`, `checkPostStatus`, `finalizePost`, `refreshTokenWithCause`, `internalPlugs` y `globalPlugs`. Un método nuevo del provider que publique va en `PUBLISHING`.
-- **El código que publica lo nuestro no se toca.** `live-instance.e2e.ts` compara cada consulta y cada petición con `origin/main`; las diferencias permitidas están en su lista, con el motivo de cada una.
-- **Red que publica con su propio cliente HTTP** y no con `SocialAbstract.fetch`: la pausa solo se revisa antes de llamar al provider. Si publica en varios pasos, llama a `beforeProviderRequest` antes de cada uno.
 - **Consulta nueva por un id que manda quien llama:** con `organizationId`. Upstream tiene una organización por persona; aquí hay una por cliente, y lo que allá es un descuido aquí cruza clientes.
+- **Versión nueva del workflow de posts:** revisar que «How a post goes out» siga siendo cierto, y las llaves de `PlatformPostsService.changeDate`, que usa `startWorkflow`.
 - **Cambio en `connectSocialMedia`:** la API usa ese mismo método y las llaves de Redis `organization:`, `login:` y `refresh:`. Si upstream cambia sus nombres, las conexiones de Creatia fallan y la prueba lo dice.
 - **Cambio en cómo se guarda `Post.error`:** revisar `platform.post.error.ts`, que lo convierte en `errorCode`.
-- **Red nueva:** agregar sus variables en `platform.networks.service.ts`. Si falta, sale como no configurada. Antes de ofrecerla, revisar que identifique la cuenta con algo único en toda la red, y que no comparta un bot entre clientes. Si no cumple, va en `unsafeNetworks`.
+- **Red nueva:** descomentarla en `integration.manager.ts` y agregar sus variables en `platform.networks.service.ts`. Si faltan, sale como no configurada. Antes de ofrecerla, revisar que identifique la cuenta con algo único en toda la red, y que no comparta un bot entre clientes. Si no cumple, va en `unsafeNetworks`.
 
 ## Verificar
 
-`offload fork` corre todo en la DGX, en un contenedor sin red que se borra al terminar. Tarda unos 17 minutos, casi todos esperando a que venzan plazos:
+`offload fork` corre todo en la DGX, en un contenedor sin red que se borra al terminar. Tarda unos 12 minutos:
 
 | Paso | Qué prueba |
 |---|---|
-| `schema` | `prisma db push` sobre una base hecha con el esquema de `origin/main`, con organizaciones, canales, posts y medios, sin aceptar pérdida de datos |
+| `schema` | `prisma db push` sobre una base hecha con el esquema de `origin/main`, con datos: no cambia ni una tabla, una columna, un índice o una fila de las que había |
 | `build-*`, `types-frontend` | Compilar backend y orquestador, y los tipos del frontend |
 | `fork-tests` | Las pruebas que no necesitan servicios |
-| `deploy-script` | `deploy.sh`: el rollback no toca la base y se niega con publicaciones pendientes, y sin workers no dice que desplegó |
-| `live-instance` | Una instancia sin ninguna variable nueva junto a otra de `origin/main`, con los mismos datos: publican en las cuatro redes, fallan, mueven y avisan, y se compara todo lo que mandan y todo lo que preguntan a la base |
-| `platform-api`, `isolation`, `publishing` | La API de plataforma, que ningún cliente llegue a lo de otro, y que cada post salga una sola vez o ninguna |
-| `upgrade` | Posts que `origin/main` dejó dormidos, preparándose o a medio publicar, terminados por esta versión; y al revés, como en un rollback |
+| `deploy-script` | `deploy.sh`: cada revisión que falla lo detiene, la imagen rechazada no queda en `:latest`, y sin la API o sin un worker por red no dice que desplegó |
+| `publishing` | Un post de la organización de siempre y uno de un cliente de Creatia salen una sola vez en cada una de las cuatro redes, cada uno con su cuenta. Mover, pausar y enterarse de los cambios |
+| `version` | Lo que programó `origin/main` sale con esta versión, y al revés, como en un rollback |
+| `platform-api`, `isolation` | Las rutas, y que ningún cliente ni aplicación con OAuth llegue a lo de otro |
 
-Las redes son falsas y viven dentro de la prueba (`alchemyai/tests/e2e/fake.networks.ts`). La protección contra direcciones internas queda prendida: `alchemyai/verify/public.loopback.cjs` hace que 127.0.0.2 sea el internet y 127.0.0.1 la red interna.
+Las redes son falsas y viven dentro de la prueba (`alchemyai/tests/e2e/fake.networks.ts`). Rechazan una petición con el token de otra cuenta, sin su encabezado de versión, o con una foto o un contenedor que no dieron antes. La protección contra direcciones internas queda prendida: `alchemyai/verify/public.loopback.cjs` hace que 127.0.0.2 sea el internet y 127.0.0.1 la red interna.
 
 Solo las pruebas que no necesitan servicios, que son las que corren en GitHub: `pnpm exec jest -c alchemyai/jest.config.js`.
 
@@ -144,45 +138,39 @@ Solo las pruebas que no necesitan servicios, que son las que corren en GitHub: `
 El build de `main` publica `ghcr.io/alchemyai-automations/postiz-app:latest` y `:<sha>`. El script versionado es `alchemyai/deploy.sh` y se copia al VPS como `/home/alchemyai/Postiz/deploy.sh`.
 
 ```
-./deploy.sh                    # :latest
+./deploy.sh                    # la última imagen de main
 ./deploy.sh <sha>              # una imagen concreta
 ./deploy.sh rollback-<stamp>   # volver a la imagen anterior, sin tocar la base
-./deploy.sh audit              # solo lee: datos que cruzan de una organización a otra
 ```
 
-### Antes de desplegar la API de plataforma
+El script hace esto, en orden, y se detiene en lo primero que falle:
+1. Revisa que no haya posts vencidos en cola y anota qué redes tienen canales conectados.
+2. Respalda la base y etiqueta la imagen actual para poder volver.
+3. Descarga la imagen nueva con su propia etiqueta (`postiz-app:candidate`). `:latest`, que es la que levanta compose, sigue siendo la que corre.
+4. Levanta Temporal y espera a que responda.
+5. Revisa otra vez los posts vencidos, cambia `:latest` y levanta la app.
+6. Espera a que la API responda y a que el contenedor nuevo atienda la cola de `main` y la de cada red conectada. Hasta entonces no dice «Desplegado».
 
-1. Agrega las variables al `.env` del VPS **antes** de desplegar. Sin ellas la imagen arranca igual, pero Creatia no puede conectar canales ni recibe eventos:
+Si `prisma db push` se detiene por una advertencia de pérdida de datos, el script la muestra y no la acepta solo. Un canal conectado de una red que esta imagen ya no trae también lo detiene: ese canal no puede publicar, hay que apagarlo.
 
-   | Variable | Valor |
-   |---|---|
-   | `CREATIA_REDIRECT_ORIGINS` | El origen de Creatia, por ejemplo `https://mkt.alchemyai.tech`. Varios se separan con comas. |
-   | `CREATIA_EVENTS_URL` | La ruta de Creatia que recibe los eventos. |
-   | `CREATIA_EVENTS_SECRET` | `openssl rand -hex 32`. El mismo valor va en Creatia. |
-   | `EXTRA_NETWORKS` | Opcional. Redes que se prenden además de las de siempre. |
+### La primera vez con la API de plataforma
 
-   Si el compose lista las variables una por una, agrégalas también ahí.
-2. Copia el `alchemyai/deploy.sh` nuevo al VPS **antes** de desplegar. Con el anterior, el rollback no arranca: su imagen intenta quitar lo que esta agrega.
-3. Corre `./deploy.sh audit`. Solo lee, y lista lo que ya cruzaba de una organización a otra.
-4. `prisma db push` crea cinco tablas `Platform…` y no toca las que ya existen: ni columnas ni índices. No pide aceptar pérdida de datos.
-5. Creatia usa la llave de la organización super admin, que actúa como cualquier cliente. Va solo en su servidor.
+1. Agrega `CREATIA_REDIRECT_ORIGINS` al `.env` del VPS **antes** de desplegar: el origen de Creatia, por ejemplo `https://mkt.alchemyai.tech`. Varios se separan con comas. Sin ella la imagen arranca igual, pero Creatia no puede conectar canales. Si el compose lista las variables una por una, agrégala también ahí.
+2. Copia el `alchemyai/deploy.sh` nuevo al VPS **antes** de desplegar. Con el anterior, el rollback no arranca: su imagen intenta quitar las tablas nuevas.
+3. `prisma db push` crea dos tablas `Platform…` y un índice en `Post`. No pide aceptar pérdida de datos.
+4. Creatia usa la llave de la organización super admin, que actúa como cualquier cliente. Va solo en su servidor.
+5. Desde esta versión, un post usa solo medios de su organización. Esta consulta, que solo lee, dice si hay alguno en cola que dependa de uno ajeno y no tenga guardada su dirección; ese no saldría, hay que volver a ponerle el archivo:
+   ```
+   docker exec alchemyai-db psql -U alchemyai -d postiz -c "SELECT p.id, p.\"organizationId\", i->>'id' AS media FROM \"Post\" p, json_array_elements(p.image::json) i LEFT JOIN \"Media\" m ON m.id = i->>'id' WHERE p.\"deletedAt\" IS NULL AND (p.state = 'QUEUE' OR p.\"intervalInDays\" > 0) AND p.image LIKE '[%' AND i->>'path' IS NULL AND m.\"organizationId\" IS DISTINCT FROM p.\"organizationId\""
+   ```
 
 Para conectar Meta (Facebook Page e Instagram con Facebook Business), crea la app como se explica abajo y guarda sus credenciales desde tu terminal con `ssh -t alchemyai /home/alchemyai/Postiz/set-meta-app.sh`. El script pide el App ID y el App secret, este último sin mostrarlo en pantalla, y recrea la app.
 
-El script hace esto, en orden:
-1. Se detiene si hay posts nuestros vencidos en cola, y en un rollback, si un cliente de Creatia tiene publicaciones pendientes. Lo revisa otra vez justo antes de cambiar la imagen.
-2. Respalda la base.
-3. Etiqueta la imagen actual para poder hacer rollback, y anota qué redes tienen workers.
-4. Descarga la imagen nueva y levanta Temporal antes que la app.
-5. Espera a que la API responda y a que los workers del contenedor nuevo atiendan sus colas: `main` y las mismas redes de antes. Hasta entonces no dice «Desplegado».
-
-Si `prisma db push` se detiene por una advertencia de pérdida de datos, el script la muestra y no la acepta solo.
-
 ### Volver atrás
 
-`./deploy.sh rollback-<stamp>` regresa el código y deja la base como está. Corre la imagen anterior con su arranque de siempre, menos `prisma db push`. Funciona porque el esquema nuevo solo agrega tablas que la imagen anterior no conoce. Al volver a desplegar, todo sigue ahí.
+`./deploy.sh rollback-<stamp>` regresa el código y deja la base como está. Corre la imagen anterior con su arranque de siempre, menos `prisma db push`. Funciona porque el esquema nuevo solo agrega: la imagen anterior no conoce esas tablas y no las toca. Al volver a desplegar, todo sigue ahí.
 
-Nuestros posts no lo notan: los publica el mismo código en las dos versiones. Los de los clientes de Creatia sí. La imagen anterior no conoce sus publicaciones, así que no los manda a su hora, y a la hora siguiente toma los vencidos sin saber si ya iban en camino. Por eso el script se niega mientras haya alguna pendiente, y dice de quién. Hay que pasarlas a borrador, o esperar a que salgan. Con `FORCE=1` sigue de todos modos.
+Los posts no lo notan, ni los nuestros ni los de los clientes de Creatia: los publica el mismo código en las dos versiones. Lo que deja de contestar es la API de plataforma, y un canal sin confirmar se queda apagado. No vuelvas con `./deploy.sh <sha viejo>`: esa imagen sí sincroniza la base al arrancar.
 
 ### Restaurar la base
 
@@ -191,7 +179,17 @@ A mano, y solo si de verdad se dañó. **No es la forma de volver atrás:** los 
 1. `docker compose stop postiz postiz-temporal`, para que nada publique mientras tanto.
 2. Respalda lo que hay, aunque esté dañado. Es lo único que dice qué salió después del respaldo.
 3. Carga el respaldo en otra base (`postiz_restored`), no encima.
-4. Compara las dos: todo post que en la dañada esté en `PUBLISHED`, que tenga otro `releaseId`, otra fecha u otro estado, o que haya vencido desde el respaldo. Cada uno se revisa en la cuenta de la red.
-5. En la restaurada, deja en `DRAFT` **todo** lo que esté en `QUEUE`, y cierra las publicaciones de Creatia (`UPDATE "PlatformPublication" SET open = NULL, phase = 'cancelled' WHERE open`). Lo que se confirme que no salió se vuelve a programar después, uno por uno.
-6. Los workflows de Temporal siguen apuntando a lo de antes. Levanta solo Temporal y termínalos todos (`temporal workflow terminate --query 'ExecutionStatus="Running"'`). Los que se repiten solos arrancan con la app.
-7. Cambia el nombre de las bases y levanta con `./deploy.sh <imagen>`.
+4. **Anota lo que se repite.** Vive en workflows que el paso 7 termina, y nada lo vuelve a crear solo. De la base dañada si se puede leer, y si no, de la restaurada:
+   ```
+   SELECT id, "organizationId", "publishDate", "intervalInDays" FROM "Post" WHERE "deletedAt" IS NULL AND "parentPostId" IS NULL AND "intervalInDays" > 0 AND state IN ('PUBLISHED', 'QUEUE');
+   SELECT id, "organizationId", title FROM "AutoPost" WHERE "deletedAt" IS NULL AND active;
+   ```
+   La siguiente fecha de cada post es `publishDate` más las veces que haga falta `intervalInDays` para quedar en el futuro.
+5. Compara las dos bases: todo post que en la dañada esté en `PUBLISHED`, que tenga otro `releaseId`, otra fecha u otro estado, o que haya vencido desde el respaldo. Cada uno se revisa en la cuenta de la red.
+6. En la restaurada, deja en `DRAFT` **todo** lo que esté en `QUEUE`.
+7. Los workflows de Temporal siguen apuntando a lo de antes. Levanta solo Temporal y termínalos todos (`temporal workflow terminate --query 'ExecutionStatus="Running"'`).
+8. Cambia el nombre de las bases y levanta con `./deploy.sh <imagen>`.
+9. **Vuelve a programar**, con la llave de super admin y `X-Postiz-Org`:
+   - lo que se confirme que no salió: `PUT /public/v1/posts/<id>/date` con su fecha y luego `/status` con `schedule`, uno por uno;
+   - cada post que se repite: `PUT /public/v1/posts/<id>/date` con su siguiente fecha y `"republish": true`. El que quedó en borrador necesita además `/status` con `schedule`;
+   - cada autopost: `PUT /public/v1/autoposts/<id>/active` con `{ "active": true }`. Si contesta 503, repítelo.
