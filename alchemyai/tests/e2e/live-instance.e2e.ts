@@ -112,13 +112,18 @@ it('publishes, fails, moves and warns exactly like origin/main', async () => {
     const moved = await api(name, 'PUT', '/posts/scheduled/date', { date: inSeconds(5), action: 'schedule' });
     expect([name, moved.status]).toEqual([name, 200]);
     ids.push('scheduled');
+    // Temporal takes a moment to list a new workflow, and until then nothing
+    // can stop it: what a person does right away would depend on chance
+    const listed = () => sleep(2500);
     // moved twice before it is due
     const late = await create(name, makePost('facebook', text(name, 'moved'), { post_type: 'post' }, { type: 'schedule', date: inSeconds(3600) }));
+    const gone = await create(name, makePost('facebook', text(name, 'deleted'), { post_type: 'post' }, { type: 'schedule', date: inSeconds(12) }));
+    await listed();
     await api(name, 'PUT', `/posts/${late}/date`, { date: inSeconds(1800), action: 'schedule' });
+    await listed();
     await api(name, 'PUT', `/posts/${late}/date`, { date: inSeconds(6), action: 'schedule' });
     ids.push(late);
     // deleted, a draft and one for later: these never go out
-    const gone = await create(name, makePost('facebook', text(name, 'deleted'), { post_type: 'post' }, { type: 'schedule', date: inSeconds(6) }));
     await api(name, 'DELETE', `/public/v1/posts/${gone}`);
     await create(name, makePost('facebook', text(name, 'draft'), { post_type: 'post' }, { type: 'draft' }));
     await finished(name, ids);
