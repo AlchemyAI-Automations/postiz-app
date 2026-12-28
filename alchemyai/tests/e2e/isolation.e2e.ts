@@ -140,14 +140,7 @@ describe('what two clients share on a network', () => {
   });
 });
 
-describe('every route of the platform API', () => {
-  // the ones of upstream with an id, that are not checked here
-  const upstream = [
-    'GET /find-slot/{id}', 'DELETE /posts/{id}', 'DELETE /posts/group/{group}', 'GET /media/{id}/status', 'GET /social/{integration}',
-    'GET /debug/posts/{id}', 'GET /clipping/{id}', 'DELETE /integrations/{id}', 'GET /integration-settings/{id}',
-    'GET /posts/{id}/missing', 'PUT /posts/{id}/settings', 'PUT /posts/{id}/attachments', 'PUT /posts/{id}/status',
-    'PUT /posts/{id}/release-id', 'GET /analytics/{integration}', 'GET /analytics/post/{postId}', 'POST /integration-trigger/{id}',
-  ];
+describe('every route with an id', () => {
   const make = async (org: string, path: string, body: object): Promise<string> => {
     const reply = await call('POST', API + path, { org, body });
     if (![200, 201].includes(reply.status) || typeof reply.body.id !== 'string') {
@@ -188,6 +181,8 @@ describe('every route of the platform API', () => {
       autopost: await make(org, '/autoposts', feed),
       webhook: await make(org, '/webhooks', hook),
       comment: await make(org, `/posts/${post}/comments`, { content: 'c', displayName: 'n' }),
+      media: await make(org, '/upload-by-reference', { url: `https://media.fake.test/of-${org}.png` }),
+      thread: (await call('GET', `${API}/posts/${post}`, { org })).body.group as string,
     };
   };
   type Ids = Awaited<ReturnType<typeof fixtures>>;
@@ -230,6 +225,25 @@ describe('every route of the platform API', () => {
     'DELETE /webhooks/{id}': [`/webhooks/${a.webhook}`],
   });
 
+  // the ones that upstream had: each one refuses in its own way
+  const upstreamOf = (a: Ids): Record<string, [string, unknown?]> => ({
+    'GET /find-slot/{id}': [`/find-slot/${a.blog}`],
+    'GET /integration-settings/{id}': [`/integration-settings/${a.blog}`],
+    'POST /integration-trigger/{id}': [`/integration-trigger/${a.blog}`, { methodName: 'x', data: {} }],
+    'DELETE /integrations/{id}': [`/integrations/${a.blog}`],
+    'GET /analytics/{integration}': [`/analytics/${a.blog}?date=7`],
+    'GET /analytics/post/{postId}': [`/analytics/post/${a.post}?date=7`],
+    'GET /media/{id}/status': [`/media/${a.media}/status`],
+    'GET /debug/posts/{id}': [`/debug/posts/${a.post}`],
+    'GET /posts/{id}/missing': [`/posts/${a.post}/missing`],
+    'PUT /posts/{id}/settings': [`/posts/${a.post}/settings`, { settings: { title: 'changed' } }],
+    'PUT /posts/{id}/attachments': [`/posts/${a.post}/attachments`, { attachments: [] }],
+    'PUT /posts/{id}/status': [`/posts/${a.post}/status`, { status: 'schedule' }],
+    'PUT /posts/{id}/release-id': [`/posts/${a.post}/release-id`, { releaseId: '1' }],
+    'DELETE /posts/{id}': [`/posts/${a.post}`],
+    'DELETE /posts/group/{group}': [`/posts/group/${a.thread}`],
+  });
+
   const rowsOf = async (org: string) => {
     const own = { where: { organizationId: org }, orderBy: { id: 'asc' } } as const;
     return JSON.stringify([
@@ -243,21 +257,24 @@ describe('every route of the platform API', () => {
       await prisma.webhooks.findMany({ ...own, include: { integrations: true } }),
       await prisma.tags.findMany({ where: { orgId: org }, orderBy: { id: 'asc' } }),
       await prisma.customer.findMany({ where: { orgId: org }, orderBy: { id: 'asc' } }),
+      await prisma.media.findMany(own),
     ]);
   };
 
-  it('is a 404 with the id of another client and a 403 for an application, and changes nothing', async () => {
+  it('refuses the id of another client, and an application, and changes nothing', async () => {
     const a = await fixtures(one, blogOne);
     const b = await fixtures(two, blogTwo);
     const routes = routesOf(a);
+    const upstream = upstreamOf(a);
 
     // a route that is added without its case here fails this test
     const { paths } = await (await fetch(`${BACKEND}/docs-json`)).json();
     const documented = Object.entries(paths as Record<string, object>)
       .filter(([path]) => path.startsWith(API) && !path.startsWith(`${API}/organizations`) && path.includes('{'))
       .flatMap(([path, methods]) => Object.keys(methods).map((method) => `${method.toUpperCase()} ${path.slice(API.length)}`))
-      .filter((route) => !upstream.includes(route));
-    expect(documented.sort()).toEqual(Object.keys(routes).sort());
+      // the name of a network, and what a client does not have
+      .filter((route) => !['GET /social/{integration}', 'GET /clipping/{id}'].includes(route));
+    expect(documented.sort()).toEqual([...Object.keys(routes), ...Object.keys(upstream)].sort());
 
     // an application that the person approved for the organization
     const token = `pos_${'a'.repeat(40)}`;
@@ -282,7 +299,11 @@ describe('every route of the platform API', () => {
     const all = (status: number) => Object.fromEntries(Object.keys(routes).map((name) => [name, status]));
     expect(await run({ org: two })).toEqual(all(404));
     expect(await run({ key: token })).toEqual(all(403));
-    // and the ones without an id
+    for (const [route, [path, body]] of Object.entries(upstream)) {
+      const { body: answer } = await call(route.split(' ')[0], API + path, { org: two, body });
+      expect([route, JSON.stringify(answer)]).toEqual([route, expect.not.stringMatching(new RegExp(`blog-one|Fixture|of-${one}`))]);
+    }
+    // the ones without an id, for an application
     for (const [method, path] of [
       ['GET', '/networks'], ['GET', '/plugs'], ['POST', '/integrations/authorize'], ['POST', '/integrations/connect-fields'],
       ['GET', '/tags'], ['POST', '/webhooks'], ['POST', '/autoposts/test-feed'], ['PUT', '/settings/shortlink'],
@@ -305,9 +326,6 @@ describe('every route of the platform API', () => {
         integration: 'wordpress', refresh: a.blog,
         fields: { domain: 'https://blog-one.fake.test', username: 'editor', password: secrets.blogPassword },
       }, 404],
-      // the routes of upstream that answered a 500
-      ['DELETE', `/integrations/${a.blog}`, undefined, 404],
-      ['PUT', `/posts/${a.post}/release-id`, { releaseId: '1' }, 404],
     ];
     for (const [method, path, body, status] of nested) {
       expect([method, path, (await call(method, API + path, { org: two, body })).status]).toEqual([method, path, status]);
